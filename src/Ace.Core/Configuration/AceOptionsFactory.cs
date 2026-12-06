@@ -25,6 +25,21 @@ public static class AceOptionsFactory
     /// so ACE keeps working with defaults.
     /// </summary>
     public static AceOptions Load(string? repositoryPath = null)
+        => LoadCore(repositoryPath, environmentOverlay: null);
+
+    /// <summary>
+    /// Testable overload: supplies configuration values in-memory instead of reading process
+    /// environment variables. Keys use the same colon-delimited format that
+    /// <c>AddEnvironmentVariables</c> produces after <c>__→:</c> translation
+    /// (e.g. <c>"ace:indexPath"</c>, <c>"ace:maxParallelism"</c>).
+    /// When <paramref name="environmentOverlay"/> is non-null it REPLACES the environment layer
+    /// entirely, giving deterministic precedence without global state.
+    /// Production callers should use <see cref="Load(string?)"/>.
+    /// </summary>
+    public static AceOptions Load(string? repositoryPath, IDictionary<string, string?> environmentOverlay)
+        => LoadCore(repositoryPath, environmentOverlay);
+
+    private static AceOptions LoadCore(string? repositoryPath, IDictionary<string, string?>? environmentOverlay)
     {
         var options = new AceOptions();
 
@@ -46,8 +61,16 @@ public static class AceOptionsFactory
             }
         }
 
-        // ACE__INDEXPATH -> ace:indexPath, ACE__MAXPARALLELISM -> ace:maxParallelism, ...
-        builder.AddEnvironmentVariables();
+        // Layer the environment (or explicit test overlay) above file config so it wins.
+        if (environmentOverlay is not null)
+        {
+            builder.AddInMemoryCollection(environmentOverlay);
+        }
+        else
+        {
+            // ACE__INDEXPATH -> ace:indexpath, ACE__MAXPARALLELISM -> ace:maxparallelism, ...
+            builder.AddEnvironmentVariables();
+        }
 
         try
         {

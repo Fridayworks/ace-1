@@ -552,6 +552,9 @@ public sealed class AceEngineFacadeTests : IDisposable
         await facade.GetStatusAsync(_repo); // initial build
 
         var graphPath = Path.Combine(_repo, ".ace", "graph.json");
+        Assert.True(File.Exists(graphPath),
+            $"BLK-02 precondition: expected graph.json at '{graphPath}'. " +
+            "If this fails, a concurrent test may have redirected AceOptions.IndexPath via process env.");
         // Rewrite with an out-of-range schema version (N-3: never hard-code the current value)
         var original = File.ReadAllText(graphPath);
         var modified = System.Text.RegularExpressions.Regex.Replace(
@@ -584,6 +587,9 @@ public sealed class AceEngineFacadeTests : IDisposable
         Assert.False(initial.Stale);
 
         var graphPath = Path.Combine(_repo, ".ace", "graph.json");
+        Assert.True(File.Exists(graphPath),
+            $"BLK-02 precondition: expected graph.json at '{graphPath}'. " +
+            "If this fails, a concurrent test may have redirected AceOptions.IndexPath via process env.");
         DateTime persistedBuiltAt;
         string persistedGraphId;
         using (var doc = JsonDocument.Parse(File.ReadAllText(graphPath)))
@@ -627,6 +633,9 @@ public sealed class AceEngineFacadeTests : IDisposable
         Assert.False(initial.Stale); // fresh build, not stale
 
         var graphPath = Path.Combine(_repo, ".ace", "graph.json");
+        Assert.True(File.Exists(graphPath),
+            $"BLK-02 precondition: expected graph.json at '{graphPath}'. " +
+            "If this fails, a concurrent test may have redirected AceOptions.IndexPath via process env.");
         var json = File.ReadAllText(graphPath);
         json = json.Replace(initial.RepositoryRevision!, "deadbeef00000000000000000000000000000000");
         File.WriteAllText(graphPath, json);

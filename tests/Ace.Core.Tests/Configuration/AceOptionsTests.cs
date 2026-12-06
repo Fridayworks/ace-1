@@ -4,19 +4,17 @@ using Ace.Core.Models;
 
 namespace Ace.Core.Tests.Configuration;
 
-/// <summary>Tests for AceOptions defaults, ace.json loading and ACE__* environment overrides.</summary>
+/// <summary>
+/// Tests for AceOptions defaults, ace.json loading and ACE__* environment overrides.
+/// BLK-02: uses the testable <see cref="AceOptionsFactory.Load(string?, IDictionary{string, string?})"/>
+/// overload to supply configuration in-memory; no process-wide env mutation.
+/// </summary>
 public class AceOptionsTests : IDisposable
 {
-    private readonly List<string> _envVarsToClear = [];
     private readonly List<string> _tempDirs = [];
 
     public void Dispose()
     {
-        foreach (var name in _envVarsToClear)
-        {
-            Environment.SetEnvironmentVariable(name, null);
-        }
-
         foreach (var dir in _tempDirs)
         {
             try
@@ -30,12 +28,6 @@ public class AceOptionsTests : IDisposable
         }
     }
 
-    private void SetEnv(string name, string value)
-    {
-        Environment.SetEnvironmentVariable(name, value);
-        _envVarsToClear.Add(name);
-    }
-
     private string CreateTempDir()
     {
         var dir = Path.Combine(Path.GetTempPath(), "ace-options-" + Guid.NewGuid().ToString("N"));
@@ -43,6 +35,31 @@ public class AceOptionsTests : IDisposable
         _tempDirs.Add(dir);
         return dir;
     }
+
+    /// <summary>
+    /// Builds an in-memory overlay dictionary mirroring the key format that
+    /// AddEnvironmentVariables() produces after __→: translation.
+    /// </summary>
+    private static IDictionary<string, string?> EnvOverlay(params (string Key, string Value)[] entries)
+    {
+        var dict = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in entries)
+        {
+            // Convert ACE__X__Y → ace:x:y (same as the real config system does).
+            var configKey = key
+                .Replace("__", ":")
+                .ToLowerInvariant();
+            // Ensure it's under the "ace" section.
+            if (!configKey.StartsWith("ace:", StringComparison.OrdinalIgnoreCase))
+            {
+                configKey = "ace:" + configKey;
+            }
+            dict[configKey] = value;
+        }
+        return dict;
+    }
+
+    // ─── Defaults ───────────────────────────────────────────────────────────────────────────
 
     [Fact]
     public void Defaults_MatchSpecification()
@@ -68,14 +85,17 @@ public class AceOptionsTests : IDisposable
         Assert.Empty(options.ArchitectureRules);
     }
 
+    // ─── Environment overlay overrides defaults (no global state) ───────────────────────────
+
     [Fact]
     public void EnvironmentVariables_OverrideDefaults()
     {
-        SetEnv("ACE__INDEXPATH", ".custom-ace");
-        SetEnv("ACE__MAXPARALLELISM", "3");
-        SetEnv("ACE__ENABLEGITANALYSIS", "true");
+        var overlay = EnvOverlay(
+            ("ACE__INDEXPATH", ".custom-ace"),
+            ("ACE__MAXPARALLELISM", "3"),
+            ("ACE__ENABLEGITANALYSIS", "true"));
 
-        var options = AceOptionsFactory.Load();
+        var options = AceOptionsFactory.Load(repositoryPath: null, overlay);
 
         Assert.Equal(".custom-ace", options.IndexPath);
         Assert.Equal(3, options.MaxParallelism);
@@ -88,12 +108,14 @@ public class AceOptionsTests : IDisposable
     [InlineData("1000", 64)]
     public void MaxParallelism_IsClampedToOneThroughSixtyFour(string envValue, int expected)
     {
-        SetEnv("ACE__MAXPARALLELISM", envValue);
+        var overlay = EnvOverlay(("ACE__MAXPARALLELISM", envValue));
 
-        var options = AceOptionsFactory.Load();
+        var options = AceOptionsFactory.Load(repositoryPath: null, overlay);
 
         Assert.Equal(expected, options.MaxParallelism);
     }
+
+    // ─── ace.json file loading ─────────────────────────────────────────────────────────────
 
     [Fact]
     public void AceJsonInRepositoryRoot_IsLoaded()
@@ -129,6 +151,8 @@ public class AceOptionsTests : IDisposable
         Assert.Equal(new[] { "Controller", "Service", "Repository" }, rule.Layers);
     }
 
+    // ─── Environment overlay wins over ace.json (precedence) ───────────────────────────────
+
     [Fact]
     public void EnvironmentVariables_WinOverAceJson()
     {
@@ -136,19 +160,53 @@ public class AceOptionsTests : IDisposable
         File.WriteAllText(
             Path.Combine(repo, "ace.json"),
             """{ "ace": { "indexPath": "from-file" } }""");
-        SetEnv("ACE__INDEXPATH", "from-env");
 
-        var options = AceOptionsFactory.Load(repo);
+        var overlay = EnvOverlay(("ACE__INDEXPATH", "from-env"));
+
+        var options = AceOptionsFactory.Load(repo, overlay);
 
         Assert.Equal("from-env", options.IndexPath);
     }
+
+    // ─── Factory precedence guard test (BLK-02 requirement 4) ──────────────────────────────
+
+    [Fact]
+    public void FactoryPrecedence_EnvOverlay_Over_File_Over_Default()
+    {
+        // Proves: environment overlay > ace.json file > built-in default.
+        // There is no separate "explicit args" layer in AceOptionsFactory by design;
+        // the caller's own AceOptions property-set is the explicit layer (tested via Normalize).
+        // This test validates the two real configurable layers + default fallback.
+        var repo = CreateTempDir();
+        File.WriteAllText(
+            Path.Combine(repo, "ace.json"),
+            """{ "ace": { "indexPath": "from-file", "maxParallelism": 4 } }""");
+
+        // Layer 1: file beats default.
+        var fileOnly = AceOptionsFactory.Load(repo, EnvOverlay());
+        Assert.Equal("from-file", fileOnly.IndexPath);
+        Assert.Equal(4, fileOnly.MaxParallelism);
+
+        // Layer 2: overlay beats file.
+        var overlayWins = AceOptionsFactory.Load(repo, EnvOverlay(("ACE__INDEXPATH", "from-overlay")));
+        Assert.Equal("from-overlay", overlayWins.IndexPath);
+        // Non-overridden key still comes from file:
+        Assert.Equal(4, overlayWins.MaxParallelism);
+
+        // Layer 3: default when neither file nor overlay supplies a value.
+        var empty = CreateTempDir();
+        var defaults = AceOptionsFactory.Load(empty, EnvOverlay());
+        Assert.Equal(".ace", defaults.IndexPath);
+    }
+
+    // ─── Fallback / resilience ─────────────────────────────────────────────────────────────
 
     [Fact]
     public void MissingConfigFile_FallsBackToDefaults()
     {
         var repo = CreateTempDir();
 
-        var options = AceOptionsFactory.Load(repo);
+        var options = AceOptionsFactory.Load(repo, EnvOverlay());
 
         Assert.Equal(".ace", options.IndexPath);
     }
@@ -159,10 +217,12 @@ public class AceOptionsTests : IDisposable
         var repo = CreateTempDir();
         File.WriteAllText(Path.Combine(repo, "ace.json"), "{ this is not valid json ");
 
-        var options = AceOptionsFactory.Load(repo);
+        var options = AceOptionsFactory.Load(repo, EnvOverlay());
 
         Assert.Equal(".ace", options.IndexPath);
     }
+
+    // ─── Path traversal / normalization ────────────────────────────────────────────────────
 
     [Theory]
     [InlineData("..\\_evil")]
@@ -199,5 +259,25 @@ public class AceOptionsTests : IDisposable
         options.Normalize();
 
         Assert.Equal("custom-index", options.IndexPath);
+    }
+
+    // ─── Overlay with exclusion patterns (replaces file list) ──────────────────────────────
+
+    [Fact]
+    public void EnvironmentOverlay_ExclusionPatterns_ReplaceFileList()
+    {
+        var repo = CreateTempDir();
+        File.WriteAllText(
+            Path.Combine(repo, "ace.json"),
+            """{ "ace": { "exclusionPatterns": ["from-file"] } }""");
+
+        var overlay = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ace:exclusionPatterns:0"] = "from-overlay",
+        };
+
+        var options = AceOptionsFactory.Load(repo, overlay);
+
+        Assert.Equal(new[] { "from-overlay" }, options.ExclusionPatterns);
     }
 }
