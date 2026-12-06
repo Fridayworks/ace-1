@@ -50,6 +50,14 @@ public sealed class CodeSearchService
             NodeType.Class or NodeType.Interface or NodeType.Record
                 => GraphMeta.GetString(node, "kind") ?? node.Type.ToString(),
             NodeType.Method => GraphMeta.GetString(node, "memberKind") ?? node.Type.ToString(),
+            // ADR-010 D3 (architect risk RR-1): the DC-002 kinds are declared explicitly so a struct or
+            // enum reports its declaration kind and a constructor its member kind, instead of falling
+            // through to the node-type name by accident. Exhaustiveness is guarded by NodeTypeParityTests
+            // (a switch expression over an enum must keep a catch-all: CS8524).
+            NodeType.Struct or NodeType.Enum
+                => GraphMeta.GetString(node, "kind") ?? node.Type.ToString(),
+            NodeType.Constructor or NodeType.Property or NodeType.Field
+                => GraphMeta.GetString(node, "memberKind") ?? node.Type.ToString(),
             _ => node.Type.ToString(),
         };
 

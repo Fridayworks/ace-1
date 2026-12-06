@@ -54,29 +54,91 @@ public sealed class ImpactEngine
         EdgeType.Tests,
     ];
 
-    /// <summary>Node types that can act as change seeds (declared code, not structure).</summary>
+    /// <summary>
+    /// Node types that can act as change seeds (declared code, not structure).
+    /// </summary>
+    /// <remarks>
+    /// ADR-010 D3: the set is <b>derived</b> from one classification function over every
+    /// <see cref="NodeType"/> value instead of being declared as a literal list, so appending a node type
+    /// forces a deliberate decision here rather than leaving the new kind silently unseeded
+    /// (architect risk RR-1). A switch <i>expression</i> over an enum cannot omit a catch-all under
+    /// TreatWarningsAsErrors (CS8524), so the enforcement class ADR-010 D5 prescribes applies:
+    /// <c>NodeTypeParityTests</c> enumerates <c>Enum.GetValues&lt;NodeType&gt;()</c> and fails if a member is
+    /// neither classified nor explicitly listed as intentionally excluded.
+    /// </remarks>
     private static readonly HashSet<NodeType> SeedNodeTypes =
-    [
-        NodeType.Class,
-        NodeType.Interface,
-        NodeType.Record,
-        NodeType.Method,
-        NodeType.Test,
-        NodeType.Api,
-    ];
+        new(Enum.GetValues<NodeType>().Where(IsSeedNodeType));
 
-    /// <summary>Node types considered "components" in reports (excludes structural nodes).</summary>
+    /// <summary>
+    /// Node types considered "components" in reports (excludes structural nodes). Derived for the same
+    /// reason and with the same test enforcement as <see cref="SeedNodeTypes"/> (ADR-010 D3).
+    /// </summary>
     private static readonly HashSet<NodeType> ComponentNodeTypes =
-    [
-        NodeType.Class,
-        NodeType.Interface,
-        NodeType.Record,
-        NodeType.Method,
-        NodeType.Test,
-        NodeType.Api,
-        NodeType.Database,
-        NodeType.StoredProcedure,
-    ];
+        new(Enum.GetValues<NodeType>().Where(IsComponentNodeType));
+
+    /// <summary>
+    /// Classifies whether a node kind can seed impact. Declared code seeds; structure and data-store
+    /// vocabulary do not (they carry no file attribution of their own).
+    /// </summary>
+    /// <param name="type">Node kind to classify.</param>
+    internal static bool IsSeedNodeType(NodeType type) => type switch
+    {
+        NodeType.Class => true,
+        NodeType.Interface => true,
+        NodeType.Record => true,
+        NodeType.Method => true,
+        NodeType.Test => true,
+        NodeType.Api => true,
+        // ADR-010 D3: the DC-002 appends are declared code, so they must seed exactly like Class — a
+        // struct change, an enum value change or a constructor change is invisible risk otherwise.
+        NodeType.Struct => true,
+        NodeType.Enum => true,
+        NodeType.Constructor => true,
+        NodeType.Property => true,
+        // Structural / store vocabulary: never seeds.
+        NodeType.Repository => false,
+        NodeType.Solution => false,
+        NodeType.Project => false,
+        NodeType.Package => false,
+        NodeType.Namespace => false,
+        NodeType.Field => false,
+        NodeType.Database => false,
+        NodeType.Table => false,
+        NodeType.StoredProcedure => false,
+        NodeType.Configuration => false,
+        _ => false,
+    };
+
+    /// <summary>
+    /// Classifies whether a node kind is reported as a component. Constructor is deliberately excluded
+    /// (ADR-010 D3): constructors are already represented by their owning type in component lists, so
+    /// seeding them without listing them keeps report text stable while still propagating impact.
+    /// </summary>
+    /// <param name="type">Node kind to classify.</param>
+    internal static bool IsComponentNodeType(NodeType type) => type switch
+    {
+        NodeType.Class => true,
+        NodeType.Interface => true,
+        NodeType.Record => true,
+        NodeType.Method => true,
+        NodeType.Test => true,
+        NodeType.Api => true,
+        NodeType.Database => true,
+        NodeType.StoredProcedure => true,
+        // ADR-010 D3 additions (Constructor intentionally absent — see the remarks).
+        NodeType.Struct => true,
+        NodeType.Enum => true,
+        NodeType.Property => true,
+        NodeType.Repository => false,
+        NodeType.Solution => false,
+        NodeType.Project => false,
+        NodeType.Package => false,
+        NodeType.Namespace => false,
+        NodeType.Field => false,
+        NodeType.Constructor => false,
+        NodeType.Configuration => false,
+        _ => false,
+    };
 
     /// <summary>Relationship names for reverse traversal (SRS §9 style: "called-by").</summary>
     private static readonly Dictionary<EdgeType, string> ReverseRelationships = new()
@@ -263,7 +325,9 @@ public sealed class ImpactEngine
             return nodeId;
         }
 
-        if (node.Type == NodeType.Method)
+        // ADR-010 D3: member kinds render as "Type.Member" through the same path. Constructor nodes were
+        // typed Method before DC-002, so including Constructor/Property here preserves today's text.
+        if (node.Type is NodeType.Method or NodeType.Constructor or NodeType.Property)
         {
             var qualified = nodeId.Contains(':') ? nodeId[(nodeId.IndexOf(':') + 1)..] : nodeId;
             var hashIndex = qualified.IndexOf('#');

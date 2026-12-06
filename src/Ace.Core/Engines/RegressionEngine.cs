@@ -13,6 +13,49 @@ public sealed class RegressionEngine
 {
     private static readonly HashSet<NodeType> TestLikeTypes = [NodeType.Test];
 
+    /// <summary>
+    /// Structural nodes that are never production components (ADR-010 D4). Derived from one classification
+    /// over every <see cref="NodeType"/> — the same "derived, not declared" discipline the impact seed and
+    /// component lists use — so appending a node kind cannot leave a new structural level (Repository,
+    /// Solution) leaking into the regression scope as if it were production code (architect risk RR-1).
+    /// Enforcement class: <c>NodeTypeParityTests</c> (ADR-010 D5b), because a switch expression over an
+    /// enum must keep a catch-all under TreatWarningsAsErrors (CS8524).
+    /// </summary>
+    private static readonly HashSet<NodeType> StructuralNodeTypes =
+        new(Enum.GetValues<NodeType>().Where(IsStructuralNodeType));
+
+    /// <summary>
+    /// Classifies the containment vocabulary. Repository and Solution are included because DC-002 adds
+    /// them as real graph nodes (ADR-013); note they could not reach a closure anyway, since
+    /// <c>EdgeType.Contains</c> is not in <see cref="ImpactEngine.ImpactEdgeTypes"/> — that is relied on
+    /// here and asserted by a test rather than left implicit.
+    /// </summary>
+    /// <param name="type">Node kind to classify.</param>
+    internal static bool IsStructuralNodeType(NodeType type) => type switch
+    {
+        NodeType.Repository => true,
+        NodeType.Solution => true,
+        NodeType.Project => true,
+        NodeType.Namespace => true,
+        NodeType.Package => true,
+        NodeType.Configuration => true,
+        NodeType.Class => false,
+        NodeType.Interface => false,
+        NodeType.Record => false,
+        NodeType.Struct => false,
+        NodeType.Enum => false,
+        NodeType.Method => false,
+        NodeType.Constructor => false,
+        NodeType.Property => false,
+        NodeType.Field => false,
+        NodeType.Api => false,
+        NodeType.Database => false,
+        NodeType.Table => false,
+        NodeType.StoredProcedure => false,
+        NodeType.Test => false,
+        _ => true,
+    };
+
     private readonly ImpactEngine _impactEngine;
     private readonly RiskEngine _riskEngine;
     private readonly TestImpactEngine _testImpactEngine;
@@ -44,14 +87,14 @@ public sealed class RegressionEngine
         var testReport = _testImpactEngine.Analyze(graph, repositoryPath, analysis.ChangedFiles);
 
         // Production components = affected closure nodes that are neither tests (or members
-        // of test types) nor structural nodes.
+        // of test types) nor structural nodes (ADR-010 D4: the structural set is derived, and now
+        // covers the Repository/Solution/Configuration levels DC-002 introduces).
         var productionComponents = analysis.Closure
             .Where(kv => kv.Value > 0)
             .Select(kv => kv.Key)
             .Where(id => !IsMemberOfTestType(graph, id))
             .Select(graph.GetNode)
-            .Where(node => !TestLikeTypes.Contains(node.Type) &&
-                           node.Type is not NodeType.Project and not NodeType.Namespace and not NodeType.Package)
+            .Where(node => !TestLikeTypes.Contains(node.Type) && !StructuralNodeTypes.Contains(node.Type))
             .Select(node => ImpactEngine.DisplayName(graph, node.Id))
             .Distinct(StringComparer.Ordinal)
             .OrderBy(name => name, StringComparer.Ordinal)
