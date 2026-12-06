@@ -1,3 +1,4 @@
+using Ace.Core.Extraction;
 using Ace.Core.Parsing;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -11,7 +12,12 @@ namespace Ace.Core.Parsing.CSharp;
 /// CSharpCompilation, SemanticModel, MSBuild/Workspaces. Never throws for malformed
 /// input; parse problems are returned as diagnostics (SRS §17).
 /// </summary>
-public sealed class CSharpAnalyzer : IAnalyzer
+/// <remarks>
+/// ACE-DC-002 (design §2.2 stage 3): this is also the <see cref="ISymbolExtractor"/> of the extraction
+/// pipeline. <see cref="ISymbolExtractor"/> derives from <see cref="IAnalyzer"/> and adds nothing, so the
+/// class gains the marker interface without changing its member set (REQ-DC002-15, design §2.6 frozen seam).
+/// </remarks>
+public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
 {
     public const string LanguageName = "C#";
 
@@ -71,7 +77,10 @@ public sealed class CSharpAnalyzer : IAnalyzer
                 d.Id,
                 d.GetMessage(),
                 d.Location.GetLineSpan().StartLinePosition.Line + 1,
-                d.Severity == DiagnosticSeverity.Error ? "error" : "warning"))
+                d.Severity == DiagnosticSeverity.Error ? "error" : "warning",
+                // design §2.7 correction 3: the column was already in the line span; the builder was
+                // simply never told. 0-based Roslyn position + 1 keeps every region 1-based.
+                d.Location.GetLineSpan().StartLinePosition.Character + 1))
             .ToList();
 
         var root = tree.GetRoot();
@@ -195,6 +204,9 @@ public sealed class CSharpAnalyzer : IAnalyzer
                 ParameterTypes = parameterTypes,
                 Attributes = AttributeNames(node.AttributeLists),
                 StartLine = Line(node),
+                StartColumn = Column(node),
+                EndLine = EndLineOf(node),
+                EndColumn = EndColumnOf(node),
                 IsPublic = IsPublic(node.Modifiers),
             };
 
@@ -222,6 +234,9 @@ public sealed class CSharpAnalyzer : IAnalyzer
                 ParameterTypes = parameterTypes,
                 Attributes = AttributeNames(node.AttributeLists),
                 StartLine = Line(node),
+                StartColumn = Column(node),
+                EndLine = EndLineOf(node),
+                EndColumn = EndColumnOf(node),
                 IsPublic = IsPublic(node.Modifiers),
             };
 
@@ -240,6 +255,9 @@ public sealed class CSharpAnalyzer : IAnalyzer
                     ReturnType = node.Type.ToString(),
                     Attributes = AttributeNames(node.AttributeLists),
                     StartLine = Line(node),
+                    StartColumn = Column(node),
+                    EndLine = EndLineOf(node),
+                    EndColumn = EndColumnOf(node),
                     IsPublic = IsPublic(node.Modifiers),
                 });
             }
@@ -260,6 +278,9 @@ public sealed class CSharpAnalyzer : IAnalyzer
                         Signature = NormalizeWhitespace($"{node.Declaration.Type} {variable.Identifier}"),
                         ReturnType = node.Declaration.Type.ToString(),
                         StartLine = Line(node),
+                        StartColumn = Column(node),
+                        EndLine = EndLineOf(node),
+                        EndColumn = EndColumnOf(node),
                         IsPublic = IsPublic(node.Modifiers),
                     });
                 }
@@ -319,6 +340,31 @@ public sealed class CSharpAnalyzer : IAnalyzer
 
         private string CurrentTypeName => _typeStack.Count > 0 ? _typeStack.Peek().Name : string.Empty;
 
+        /// <summary>
+        /// Enum members are captured as <see cref="MemberKind.EnumMember"/> entries so the builder can
+        /// write them as <c>Metadata["enumMembers"]</c> on the Enum node instead of minting nodes for them
+        /// (ADR-010 D1). They never become graph nodes and never produce edges.
+        /// </summary>
+        public override void VisitEnumMemberDeclaration(EnumMemberDeclarationSyntax node)
+        {
+            if (_typeStack.Count > 0 && _typeStack.Peek().Kind == TypeKind.Enum)
+            {
+                _typeStack.Peek().Members.Add(new MemberInfo
+                {
+                    Name = node.Identifier.Text,
+                    Kind = MemberKind.EnumMember,
+                    Signature = node.Identifier.Text,
+                    StartLine = Line(node),
+                    StartColumn = Column(node),
+                    EndLine = EndLineOf(node),
+                    EndColumn = EndColumnOf(node),
+                    IsPublic = true, // accessibility follows the enum type; no modifier list of its own
+                });
+            }
+
+            base.VisitEnumMemberDeclaration(node);
+        }
+
         private void VisitTypeDeclaration(
             SyntaxNode node,
             string name,
@@ -371,6 +417,15 @@ public sealed class CSharpAnalyzer : IAnalyzer
         }
 
         private int Line(SyntaxNode node) => _tree.GetLineSpan(node.Span).StartLinePosition.Line + 1;
+
+        /// <summary>1-based start column of a node, or 0 when the tree cannot map the span.</summary>
+        private int Column(SyntaxNode node) => _tree.GetLineSpan(node.Span).StartLinePosition.Character + 1;
+
+        /// <summary>1-based end line of a node.</summary>
+        private int EndLineOf(SyntaxNode node) => _tree.GetLineSpan(node.Span).EndLinePosition.Line + 1;
+
+        /// <summary>1-based end column of a node.</summary>
+        private int EndColumnOf(SyntaxNode node) => _tree.GetLineSpan(node.Span).EndLinePosition.Character + 1;
 
         private static bool IsPublic(SyntaxTokenList modifiers)
             => modifiers.Any(m => m.IsKind(SyntaxKind.PublicKeyword));

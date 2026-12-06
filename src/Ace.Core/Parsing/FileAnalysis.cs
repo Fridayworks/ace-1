@@ -47,6 +47,11 @@ public enum MemberKind
     Constructor,
     Event,
     Delegate,
+    // ACE-DC-002 (ADR-010 D1): appended at the end, never reordered. Enum members are graph
+    // metadata, not nodes; the kind exists so the parser can carry them to the builder without
+    // lying about them being fields. MemberKind is not an input to any id formula.
+    /// <summary>A declaration inside an <c>enum</c> body (metadata on the Enum node, never a node).</summary>
+    EnumMember,
 }
 
 /// <summary>A declared member (method/property/field/constructor) extracted from a type.</summary>
@@ -68,7 +73,17 @@ public sealed record MemberInfo
     /// <summary>Attribute names applied to the member (e.g. "Fact", "HttpGet").</summary>
     public IReadOnlyList<string> Attributes { get; init; } = [];
 
+    /// <summary>1-based start line of the declaration.</summary>
     public int StartLine { get; init; }
+
+    /// <summary>1-based start column of the declaration; 0 when unknown (ADR-011 D1, design §2.7 correction 3).</summary>
+    public int StartColumn { get; init; }
+
+    /// <summary>1-based end line of the declaration; 0 when unknown.</summary>
+    public int EndLine { get; init; }
+
+    /// <summary>1-based end column of the declaration; 0 when unknown.</summary>
+    public int EndColumn { get; init; }
 
     public bool IsPublic { get; init; }
 }
@@ -129,7 +144,9 @@ public sealed record DiRegistration
 /// <param name="Message">Human-readable message.</param>
 /// <param name="Line">1-based line where the diagnostic was reported.</param>
 /// <param name="Severity">"error" or "warning".</param>
-public sealed record ParseDiagnostic(string Id, string Message, int Line, string Severity);
+/// <param name="Column">1-based column; 0 when unknown. Appended last as an optional parameter
+/// (design §2.7 correction 3) so every existing 4-argument construction keeps compiling.</param>
+public sealed record ParseDiagnostic(string Id, string Message, int Line, string Severity, int Column = 0);
 
 /// <summary>
 /// Everything a language analyzer extracted from a single source file (FR-003).

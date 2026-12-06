@@ -1,3 +1,5 @@
+using Ace.Core.Extraction;
+
 namespace Ace.Core.Models;
 
 /// <summary>Static holder for graph schema versioning (ADR-004).</summary>
@@ -33,4 +35,17 @@ public sealed record GraphMetadata
 
     /// <summary>Total edge count at build time.</summary>
     public int EdgeCount { get; init; }
+
+    /// <summary>
+    /// Quantified completeness of the build (ADR-012 D3, design §3.4). Absent on DC-001 documents,
+    /// where it means <i>unknown</i> — deliberately not "complete" (ADR-012 D5).
+    /// Never an input to <c>GraphId</c> (AC-75d, ADR-016 D4).
+    /// </summary>
+    public AnalysisCompleteness? Completeness { get; init; }
+
+    /// <summary>
+    /// Capped diagnostic samples for the build (ADR-012 D6); exact totals ride on
+    /// <see cref="Completeness"/>. Never an input to <c>GraphId</c> (AC-75d).
+    /// </summary>
+    public IReadOnlyList<ExtractionDiagnostic>? Diagnostics { get; init; }
 }

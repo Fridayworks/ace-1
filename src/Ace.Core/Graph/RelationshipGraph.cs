@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using Ace.Core.Extraction;
 using Ace.Core.Models;
 
 namespace Ace.Core.Graph;
@@ -129,7 +130,11 @@ public sealed class RelationshipGraph
             SchemaVersion = GraphSchema.CurrentVersion,
             BuiltAtUtc = request.BuiltAtUtc,
             NodeCount = 0,
-            EdgeCount = 0
+            EdgeCount = 0,
+            // design §2.7 correction 2 / §3.4: GraphMetadata is all-init, so completeness and diagnostics
+            // ride in through the request and are copied here. Neither is an identity input (AC-75d).
+            Completeness = request.Completeness,
+            Diagnostics = request.Diagnostics,
         };
 
         return Create(graph, metadata);
@@ -182,9 +187,21 @@ public sealed class RelationshipGraph
     }
 }
 
-/// <summary>Parameters for building a RelationshipGraph snapshot (GraphBuilder extension).</summary>
+/// <summary>
+/// Parameters for building a RelationshipGraph snapshot (GraphBuilder extension).
+/// The first four members are unchanged and stay in place; the last two are additive (design §3.4) and
+/// are excluded from every id computation (ADR-016 D4, AC-75d).
+/// </summary>
+/// <param name="RepositoryRoot">Canonical repository root path.</param>
+/// <param name="RepositoryRevision">Git sha or content hash, never empty (ADR-006).</param>
+/// <param name="AnalyzerVersion">Analyzer lineage label.</param>
+/// <param name="BuiltAtUtc">Build timestamp (persisted, never hashed).</param>
+/// <param name="Completeness">Derived completeness of the extraction run, when known (ADR-012 D3).</param>
+/// <param name="Diagnostics">Capped diagnostic samples of the run, when known (ADR-012 D6).</param>
 public sealed record GraphBuildRequest(
     string RepositoryRoot,
     string RepositoryRevision,
     string AnalyzerVersion,
-    DateTime BuiltAtUtc);
+    DateTime BuiltAtUtc,
+    AnalysisCompleteness? Completeness = null,
+    IReadOnlyList<ExtractionDiagnostic>? Diagnostics = null);

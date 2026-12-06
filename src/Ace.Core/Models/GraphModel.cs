@@ -20,6 +20,13 @@ public enum NodeType
     StoredProcedure,
     Test,
     Configuration,
+    // ADR-010 D2: appended strictly at the end (ordinals 17,18,19). No existing member moves.
+    /// <summary>A C# value-type declaration (ADR-010 D1).</summary>
+    Struct,
+    /// <summary>An enum declaration; enum members are metadata, not nodes (ADR-010 D1).</summary>
+    Enum,
+    /// <summary>A constructor declaration, id-suffixed <c>#ctor</c> (ADR-010 D1/D2).</summary>
+    Constructor,
 }
 
 /// <summary>Edge types in the ACE graph (SRS §10).</summary>
@@ -102,6 +109,33 @@ public sealed record GraphEdge
     /// <summary>Deterministic relationship identifier (ADR-003). Null only on legacy/in-memory
     /// edges that predate this feature; recomputed on demand, never required for construction.</summary>
     public string? RelationshipId { get; init; }
+
+    /// <summary>Structured source evidence for the fact (ADR-011 D2). Additive: null on documents
+    /// written before DC-002. <see cref="Location"/> is the derived display string of this site.</summary>
+    public SourceLocation? Site { get; init; }
+}
+
+/// <summary>
+/// A 1-based source region inside a repository-relative file (ADR-011 D1, design §3.2).
+/// Deliberately named <c>Site</c>/<c>SourceLocation</c> and never <c>Position</c>: the renderer-neutrality
+/// guard forbids the banned token in any persisted member name (DC2-C8, gap G-20).
+/// </summary>
+public sealed record SourceLocation
+{
+    /// <summary>Repository-relative path, forward slashes — the same form as <c>FileAnalysis.FilePath</c>.</summary>
+    public required string RelativePath { get; init; }
+
+    /// <summary>1-based start line; 0 means unknown.</summary>
+    public int StartLine { get; init; }
+
+    /// <summary>1-based start column; 0 means unknown.</summary>
+    public int StartColumn { get; init; }
+
+    /// <summary>1-based end line; 0 means unknown.</summary>
+    public int EndLine { get; init; }
+
+    /// <summary>1-based end column; 0 means unknown.</summary>
+    public int EndColumn { get; init; }
 }
 
 /// <summary>Structured repository context (FR-002).</summary>
