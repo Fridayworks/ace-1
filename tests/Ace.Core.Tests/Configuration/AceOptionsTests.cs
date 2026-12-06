@@ -280,4 +280,161 @@ public class AceOptionsTests : IDisposable
 
         Assert.Equal(new[] { "from-overlay" }, options.ExclusionPatterns);
     }
+
+    // ─── ACE-DC-002: extraction options (design §6 config table) ─────────────────────────────
+
+    [Fact]
+    public void ExtractionDefaults_MatchTheApprovedConfigurationTable()
+    {
+        var options = new AceOptions();
+
+        // ADR-008 D2 gate decision: the shipped default reproduces today's observable behaviour, so the
+        // options are inert plumbing in Phase A rather than a behaviour change.
+        Assert.Equal(SemanticDepthMode.SyntaxOnly, options.SemanticDepth);
+        Assert.True(options.RetryIncomplete);
+        Assert.Equal(MemberInclusionMode.Public, options.MemberInclusion);
+        Assert.Equal(200, options.MaxDiagnosticsPersisted);
+        Assert.Equal(2_000, options.Tier2MaxFiles);
+        Assert.Equal(64L * 1024 * 1024, options.Tier2MaxSourceBytes);
+        Assert.Equal(string.Empty, options.ReferenceAssemblyPath);
+    }
+
+    [Fact]
+    public void ExtractionOptions_AreLoadedFromAceJson()
+    {
+        var repo = CreateTempDir();
+        File.WriteAllText(
+            Path.Combine(repo, "ace.json"),
+            """
+            { "ace": { "semanticDepth": "Compilation", "retryIncomplete": false, "memberInclusion": "All",
+              "maxDiagnosticsPersisted": 42, "tier2MaxFiles": 7, "tier2MaxSourceBytes": 1024,
+              "referenceAssemblyPath": "C:/refs" } }
+            """);
+
+        var options = AceOptionsFactory.Load(repo);
+
+        Assert.Equal(SemanticDepthMode.Compilation, options.SemanticDepth);
+        Assert.False(options.RetryIncomplete);
+        Assert.Equal(MemberInclusionMode.All, options.MemberInclusion);
+        Assert.Equal(42, options.MaxDiagnosticsPersisted);
+        Assert.Equal(7, options.Tier2MaxFiles);
+        Assert.Equal(1024L, options.Tier2MaxSourceBytes);
+        Assert.Equal("C:/refs", options.ReferenceAssemblyPath);
+    }
+
+    [Fact]
+    public void ExtractionOptions_AreOverridableByEnvironmentOverlay()
+    {
+        var overlay = EnvOverlay(
+            ("ACE__SEMANTICDEPTH", "InRepo"),
+            ("ACE__RETRYINCOMPLETE", "false"),
+            ("ACE__MEMBERINCLUSION", "All"),
+            ("ACE__MAXDIAGNOSTICSPERSISTED", "5"));
+
+        var options = AceOptionsFactory.Load(repositoryPath: null, overlay);
+
+        Assert.Equal(SemanticDepthMode.InRepo, options.SemanticDepth);
+        Assert.False(options.RetryIncomplete);
+        Assert.Equal(MemberInclusionMode.All, options.MemberInclusion);
+        Assert.Equal(5, options.MaxDiagnosticsPersisted);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void NonPositiveDiagnosticCap_NormalisesToTheDefault(int configured)
+    {
+        var options = new AceOptions { MaxDiagnosticsPersisted = configured };
+
+        options.Normalize();
+
+        Assert.Equal(200, options.MaxDiagnosticsPersisted);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-7)]
+    public void NonPositiveTier2Caps_NormaliseToTheDefaults(int configured)
+    {
+        var options = new AceOptions
+        {
+            Tier2MaxFiles = configured,
+            Tier2MaxSourceBytes = configured,
+        };
+
+        options.Normalize();
+
+        Assert.Equal(2_000, options.Tier2MaxFiles);
+        Assert.Equal(64L * 1024 * 1024, options.Tier2MaxSourceBytes);
+    }
+
+    [Fact]
+    public void NullReferenceAssemblyPath_NormalisesToEmpty()
+    {
+        var options = new AceOptions { ReferenceAssemblyPath = null! };
+
+        options.Normalize();
+
+        Assert.Equal(string.Empty, options.ReferenceAssemblyPath);
+    }
+
+    [Fact]
+    public void TierNames_AreThePersistedArtefactVocabulary()
+    {
+        // DC2-C6: AnalysisCompleteness.SemanticDepth stores these exact strings, so renaming a member
+        // would silently change a persisted value. Ordinals are pinned for the same reason.
+        Assert.Equal(["SyntaxOnly", "InRepo", "Compilation"], Enum.GetNames<SemanticDepthMode>());
+        Assert.Equal(["Public", "All"], Enum.GetNames<MemberInclusionMode>());
+        Assert.Equal(0, (int)SemanticDepthMode.SyntaxOnly);
+        Assert.Equal(0, (int)MemberInclusionMode.Public);
+    }
+
+    [Fact]
+    public void FlippingEveryExtractionOption_ChangesNothingInTodayPipeline()
+    {
+        // The acceptance criterion for task item 7: defaults AND non-defaults are inert until Phase B/C
+        // moves the consumers. Discovery + analysis + the legacy builder must be byte-identical.
+        var baseline = BuildTodayGraph(new AceOptions());
+        var flipped = BuildTodayGraph(new AceOptions
+        {
+            SemanticDepth = SemanticDepthMode.Compilation,
+            RetryIncomplete = false,
+            MemberInclusion = MemberInclusionMode.All,
+            MaxDiagnosticsPersisted = 1,
+            Tier2MaxFiles = 1,
+            Tier2MaxSourceBytes = 1,
+            ReferenceAssemblyPath = "/does/not/exist",
+        });
+
+        Assert.Equal(baseline, flipped);
+    }
+
+    /// <summary>The observable graph shape for the shipped pipeline, under the given options.</summary>
+    private static string BuildTodayGraph(AceOptions options)
+    {
+        var root = TestPaths.SampleRepo;
+        var discovery = new Ace.Core.Discovery.RepositoryDiscovery(new Ace.Core.Platform.FileSystemService(), options);
+        var discovered = discovery.Discover(root);
+        var analyzer = new Ace.Core.Parsing.CSharp.CSharpAnalyzer();
+
+        var files = discovered.Files
+            .Where(f => f.Category is Ace.Core.Discovery.FileCategory.Source or Ace.Core.Discovery.FileCategory.Test)
+            .Select(f => new Ace.Core.Parsing.AnalyzedFile(f.RelativePath,
+                analyzer.AnalyzeAsync(f.RelativePath, File.ReadAllText(f.FullPath)).GetAwaiter().GetResult()))
+            .ToList();
+
+        var projects = discovered.Files
+            .Where(f => f.Category == Ace.Core.Discovery.FileCategory.Project)
+            .Select(f => Ace.Core.Graph.CsprojInfo.TryParse(f.RelativePath, File.ReadAllText(f.FullPath)))
+            .Where(p => p is not null)
+            .Cast<Ace.Core.Graph.CsprojInfo>()
+            .ToList();
+
+        var graph = new Ace.Core.Graph.GraphBuilder().Build(files, projects);
+
+        return string.Join("|", graph.GetNodes().Select(n => n.Id).Order(StringComparer.Ordinal)) +
+               "#" + string.Join("|", graph.GetEdges()
+                   .Select(e => $"{e.SourceId}>{(int)e.Type}>{e.TargetId}")
+                   .Order(StringComparer.Ordinal));
+    }
 }
