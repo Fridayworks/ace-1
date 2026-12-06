@@ -1,3 +1,5 @@
+using Ace.Core.Configuration;
+using Ace.Core.Extraction;
 using Ace.Core.Models;
 using Ace.Core.Parsing;
 
@@ -10,10 +12,22 @@ namespace Ace.Core.Graph;
 /// <see cref="Confidence.Calculated"/>; name-heuristic edges (CALLS, TESTS) carry
 /// <see cref="Confidence.Inferred"/> with a score below 1.0 and file:line evidence (§4.3).
 /// </summary>
-public sealed class GraphBuilder
+/// <remarks>
+/// ACE-DC-002 Phase A (design §1.4 <c>Graph/GraphBuilder.cs</c> “EXTENDED / reduced”): the builder is now
+/// the stage-5 <see cref="IGraphAssembler"/>. It stops discarding what the parser already knows
+/// (<c>Struct</c>/<c>Enum</c>/<c>Constructor</c>/<c>Property</c>), emits the Repository and Solution
+/// CONTAINS levels (ADR-013), and finally sets <c>Analyzer</c>/<c>CreatedAt</c>/<c>Site</c> on edges
+/// (ADR-011). The five relationship families (<see cref="AddInheritanceEdges"/> …
+/// <see cref="AddTestEdges"/>) stay here and keep their existing heurisms: extracting them into
+/// <c>IRelationshipExtractor</c> is Phase B.
+/// </remarks>
+public sealed class GraphBuilder : IGraphAssembler
 {
     /// <summary>Analyzer label recorded on edges produced from C# syntax analysis.</summary>
     public const string AnalyzerId = "csharp-roslyn/1.0";
+
+    /// <summary>Reserved constructor member suffix (ADR-010 D2: id <c>{typeId}#ctor</c>).</summary>
+    public const string ConstructorSuffix = "ctor";
 
     /// <summary>Confidence score for name-heuristic CALLS edges (§4.3).</summary>
     public const double CallConfidenceScore = 0.6;
@@ -30,6 +44,8 @@ public sealed class GraphBuilder
 
     // project name → node id
     private readonly Dictionary<string, string> _projectIds = new(StringComparer.OrdinalIgnoreCase);
+    // project relative path → node id, so solution entries can be reconciled against discovered projects
+    private readonly Dictionary<string, string> _projectIdsByPath = new(StringComparer.OrdinalIgnoreCase);
     // simple type name → type node ids (deterministic insertion order)
     private readonly Dictionary<string, List<string>> _typesByName = new(StringComparer.Ordinal);
     // "Namespace.Type" → type node id
@@ -42,27 +58,103 @@ public sealed class GraphBuilder
     private readonly Dictionary<string, string> _typesByFile = new(StringComparer.Ordinal);
     // method name → method node ids
     private readonly Dictionary<string, List<string>> _methodsByName = new(StringComparer.Ordinal);
-    // member node ids (methods + ctors)
+    // member node ids (methods + ctors + public properties)
     private readonly HashSet<string> _memberIds = new(StringComparer.Ordinal);
+    // "typeId#TypeName" → "typeId#ctor": call sites inside a constructor body name the type, not #ctor
+    private readonly Dictionary<string, string> _memberIdAliases = new(StringComparer.Ordinal);
     // test type node ids
     private readonly List<string> _testTypeIds = [];
 
     private List<CsprojInfo> _projects = [];
+    private IReadOnlyList<SlnInfo> _solutions = [];
+    private RepositoryIdentity? _identity;
+
+    /// <summary>
+    /// Timestamp written to <c>GraphEdge.CreatedAt</c>. Supplied from <see cref="GraphBuildRequest.BuiltAtUtc"/>
+    /// by <see cref="BuildSnapshot"/> so a rebuild of unchanged content stays byte-stable for a fixed request;
+    /// null on the legacy <see cref="Build"/> path (the member is omitted by the serializer).
+    /// </summary>
+    private DateTime? _edgeCreatedAt;
+
+    private readonly RepositorySymbolTable _symbols = new();
+
+    private readonly MemberInclusionMode _memberInclusion;
+
+    /// <summary>
+    /// Creates a builder. <paramref name="memberInclusion"/> controls declared-member depth
+    /// (ADR-010 D7); the default reproduces the shipped method/constructor set plus public properties.
+    /// </summary>
+    /// <param name="memberInclusion">Which members become nodes. <see cref="MemberInclusionMode.Public"/> is the default.</param>
+    public GraphBuilder(MemberInclusionMode memberInclusion = MemberInclusionMode.Public)
+        => _memberInclusion = memberInclusion;
+
+    /// <summary>
+    /// The repository-wide Tier-1 symbol registry (ADR-008 D1, design §1.3 stage 3.5) filled during this
+    /// build. Phase A exposes it from the node/hierarchy pass; the relationship families still use their
+    /// existing in-builder heurisms and migrate to it in Phase B.
+    /// </summary>
+    public RepositorySymbolTable SymbolTable => _symbols;
 
     /// <summary>Builds the graph for a repository's analyzed files and project files.</summary>
+    /// <remarks>
+    /// Signature frozen (design §2.5 stage 5 — called at <c>AceEngineFacade.cs:692-694</c>): the legacy
+    /// entry point yields no Repository/Solution level because it carries no <see cref="RepositoryIdentity"/>.
+    /// </remarks>
     public ICodeGraph Build(IReadOnlyCollection<AnalyzedFile> analyzedFiles, IReadOnlyCollection<CsprojInfo> projectFiles)
+        => BuildCore(analyzedFiles, projectFiles, [], null);
+
+    /// <summary>
+    /// Stage 5 (design §2.2): assembles the full CONTAINS hierarchy
+    /// <c>repo: → sln: → Project → Namespace → Type → Member</c> (ADR-013 D2) from the extracted symbol
+    /// set, the project files, the solution files and the repository identity.
+    /// </summary>
+    /// <param name="files">Analyzer output, one entry per source file.</param>
+    /// <param name="projects">Parsed project files.</param>
+    /// <param name="solutions">Parsed solution files (may be empty).</param>
+    /// <param name="identity">Repository identity supplying the path-free <c>repo:</c> anchor (ADR-013 D1).</param>
+    /// <param name="ct">Cancellation token.</param>
+    public ICodeGraph Assemble(
+        IReadOnlyList<AnalyzedFile> files,
+        IReadOnlyList<CsprojInfo> projects,
+        IReadOnlyList<SlnInfo> solutions,
+        RepositoryIdentity identity,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(solutions);
+        ArgumentNullException.ThrowIfNull(identity);
+
+        return BuildCore(files, projects, solutions, identity);
+    }
+
+    private ICodeGraph BuildCore(
+        IReadOnlyCollection<AnalyzedFile> analyzedFiles,
+        IReadOnlyCollection<CsprojInfo> projectFiles,
+        IReadOnlyList<SlnInfo> solutions,
+        RepositoryIdentity? identity)
     {
         ArgumentNullException.ThrowIfNull(analyzedFiles);
         ArgumentNullException.ThrowIfNull(projectFiles);
+
+        _identity = identity;
+        _solutions = solutions;
 
         _projects = projectFiles
             .OrderByDescending(p => p.RelativeDirectory.Length)
             .ThenBy(p => p.RelativePath, StringComparer.Ordinal)
             .ToList();
 
+        AddRepositoryNode();
+        AddSolutionNodes();
+
         foreach (var project in _projects)
         {
             AddProjectNode(project.ProjectName, project.RelativePath);
+        }
+
+        foreach (var file in analyzedFiles.OrderBy(f => f.RelativePath, StringComparer.Ordinal))
+        {
+            _symbols.Add(file.Analysis);
         }
 
         foreach (var file in analyzedFiles.OrderBy(f => f.RelativePath, StringComparer.Ordinal))
@@ -89,11 +181,95 @@ public sealed class GraphBuilder
         IReadOnlyCollection<CsprojInfo> projectFiles,
         GraphBuildRequest request)
     {
+        ArgumentNullException.ThrowIfNull(request);
+
+        // Edge CreatedAt rides on the request timestamp rather than a wall clock, so two builds of the
+        // same content with the same request stay byte-equal (NFR-01) and CreatedAt never enters an
+        // identity formula (ADR-003, ADR-016 D4).
+        _edgeCreatedAt = request.BuiltAtUtc;
         var graph = Build(analyzedFiles, projectFiles);
         return RelationshipGraph.Create(graph, request);
     }
 
+    /// <summary>
+    /// Stage-5 snapshot entry point: assembles the hierarchy-aware graph and normalises it
+    /// (design §2.2 stage 5/6 wiring, ADR-009 D6 ordering).
+    /// </summary>
+    /// <param name="files">Analyzer output.</param>
+    /// <param name="projects">Parsed project files.</param>
+    /// <param name="solutions">Parsed solution files.</param>
+    /// <param name="identity">Repository identity.</param>
+    /// <param name="request">Snapshot build request (revision, analyzer version, timestamp, completeness).</param>
+    /// <param name="ct">Cancellation token.</param>
+    public RelationshipGraph BuildSnapshot(
+        IReadOnlyList<AnalyzedFile> files,
+        IReadOnlyList<CsprojInfo> projects,
+        IReadOnlyList<SlnInfo> solutions,
+        RepositoryIdentity identity,
+        GraphBuildRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        _edgeCreatedAt = request.BuiltAtUtc;
+        var graph = Assemble(files, projects, solutions, identity, ct);
+        return RelationshipGraph.Create(graph, request);
+    }
+
     // ---------------------------------------------------------------- nodes
+
+    /// <summary>
+    /// Emits the path-free <c>repo:</c> root node (ADR-013 D1) — only when an identity was supplied, so the
+    /// legacy <see cref="Build"/> entry point keeps its DC-001 shape. No machine path is written into the
+    /// node: identity is a constant, which is what keeps the id stable across machines.
+    /// </summary>
+    private void AddRepositoryNode()
+    {
+        if (_identity is null || !_nodeIds.Add(RepositoryIdentity.NodeId))
+        {
+            return;
+        }
+
+        _graph.AddNode(new GraphNode
+        {
+            Id = RepositoryIdentity.NodeId,
+            Type = NodeType.Repository,
+            Name = _identity.Name,
+        });
+    }
+
+    /// <summary>
+    /// Emits one <c>sln:{fileName}</c> node per parsed solution plus the <c>repo: → sln:</c> CONTAINS edge
+    /// (ADR-013 D1/D2, design §3.3).
+    /// </summary>
+    private void AddSolutionNodes()
+    {
+        if (_identity is null)
+        {
+            return;
+        }
+
+        foreach (var solution in _solutions
+                     .OrderBy(s => s.RelativePath, StringComparer.Ordinal)
+                     .Where(s => _nodeIds.Add(s.NodeId)))
+        {
+            _graph.AddNode(new GraphNode
+            {
+                Id = solution.NodeId,
+                Type = NodeType.Solution,
+                Name = solution.SolutionName,
+                FilePath = solution.RelativePath,
+            });
+
+            AddEdge(
+                RepositoryIdentity.NodeId,
+                solution.NodeId,
+                EdgeType.Contains,
+                Confidence.Observed,
+                "solution-declaration",
+                solution.RelativePath,
+                site: new SourceLocation { RelativePath = solution.RelativePath });
+        }
+    }
 
     private void AddProjectNode(string projectName, string? filePath = null)
     {
@@ -104,6 +280,11 @@ public sealed class GraphBuilder
         }
 
         _projectIds[projectName] = id;
+        if (!string.IsNullOrEmpty(filePath))
+        {
+            _projectIdsByPath[filePath] = id;
+        }
+
         _graph.AddNode(new GraphNode
         {
             Id = id,
@@ -112,6 +293,41 @@ public sealed class GraphBuilder
             FilePath = filePath,
             Project = projectName,
         });
+
+        if (_identity is null)
+        {
+            return;
+        }
+
+        // Discovery is authoritative (ADR-013 D3): every project the scanner found hangs off the repository.
+        AddEdge(
+            RepositoryIdentity.NodeId,
+            id,
+            EdgeType.Contains,
+            Confidence.Observed,
+            "project-discovery",
+            filePath);
+
+        // Membership additionally links a solution to the projects it lists; entries that name a project
+        // discovery never returned degrade quietly (no invented node).
+        foreach (var solution in _solutions.OrderBy(s => s.RelativePath, StringComparer.Ordinal))
+        {
+            foreach (var entry in solution.Projects)
+            {
+                if (_projectIdsByPath.TryGetValue(solution.ResolveEntryPath(entry), out var listedProjectId) &&
+                    listedProjectId == id)
+                {
+                    AddEdge(
+                        solution.NodeId,
+                        id,
+                        EdgeType.Contains,
+                        Confidence.Calculated,
+                        "solution-entry",
+                        solution.RelativePath,
+                        site: new SourceLocation { RelativePath = solution.RelativePath });
+                }
+            }
+        }
     }
 
     private string OwningProject(string relativePath)
@@ -158,6 +374,27 @@ public sealed class GraphBuilder
 
             if (_nodeIds.Add(typeId))
             {
+                var qualifiedName = type.Namespace.Length > 0 ? $"{type.Namespace}.{type.Name}" : type.Name;
+                var metadata = new Dictionary<string, object?>
+                {
+                    ["kind"] = type.Kind.ToString(),
+                    ["isPublic"] = type.IsPublic,
+                    ["attributes"] = type.Attributes,
+                    ["startLine"] = type.StartLine,
+                    ["endLine"] = type.EndLine,
+                    // design §3.2: the namespace-qualified name is a metadata key, never a second id form.
+                    ["qualifiedName"] = qualifiedName,
+                };
+
+                if (type.Kind == TypeKind.Enum)
+                {
+                    // ADR-010 D1: enum values are data on the Enum node, never graph nodes of their own.
+                    metadata["enumMembers"] = type.Members
+                        .Where(m => m.Kind == MemberKind.EnumMember)
+                        .Select(m => m.Name)
+                        .ToList();
+                }
+
                 _graph.AddNode(new GraphNode
                 {
                     Id = typeId,
@@ -166,14 +403,7 @@ public sealed class GraphBuilder
                     FilePath = file.RelativePath,
                     Project = project,
                     Namespace = type.Namespace,
-                    Metadata = new Dictionary<string, object?>
-                    {
-                        ["kind"] = type.Kind.ToString(),
-                        ["isPublic"] = type.IsPublic,
-                        ["attributes"] = type.Attributes,
-                        ["startLine"] = type.StartLine,
-                        ["endLine"] = type.EndLine,
-                    },
+                    Metadata = metadata,
                 });
 
                 if (!_typesByName.TryGetValue(type.Name, out var namesList))
@@ -193,7 +423,14 @@ public sealed class GraphBuilder
             }
 
             _typesByFile.TryAdd($"{file.RelativePath}|{type.Name}", typeId);
-            AddEdge(namespaceId, typeId, EdgeType.Contains, Confidence.Observed, "type-declaration", $"{file.RelativePath}:{type.StartLine}");
+            AddEdge(
+                namespaceId,
+                typeId,
+                EdgeType.Contains,
+                Confidence.Observed,
+                "type-declaration",
+                $"{file.RelativePath}:{type.StartLine}",
+                site: new SourceLocation { RelativePath = file.RelativePath, StartLine = type.StartLine });
         }
     }
 
@@ -210,15 +447,21 @@ public sealed class GraphBuilder
 
                 foreach (var member in type.Members)
                 {
-                    // Graph keeps at least public methods/constructors; properties and
-                    // fields stay in node metadata to bound graph size.
-                    var isMethodLike = member.Kind is MemberKind.Method or MemberKind.Constructor;
-                    if (!isMethodLike || !member.IsPublic)
+                    var nodeKind = MapMemberNodeType(member.Kind);
+
+                    // Graph keeps the public members of the node-bearing kinds; fields, events and enum
+                    // values stay in node metadata to bound graph size (ADR-010 D1/D7, NFR-05).
+                    if (nodeKind is null || !IncludesMember(member))
                     {
                         continue;
                     }
 
-                    var baseId = $"{typeId}#{member.Name}";
+                    // ADR-010 D2: a constructor node id is "{typeId}#ctor". The declaration-name form the
+                    // call-site resolver derives keeps resolving through _memberIdAliases, so no existing
+                    // edge loses its endpoint.
+                    var baseId = nodeKind == NodeType.Constructor
+                        ? $"{typeId}#{ConstructorSuffix}"
+                        : $"{typeId}#{member.Name}";
                     var memberId = baseId;
                     var suffix = 2;
                     while (!_memberIds.Add(memberId))
@@ -226,10 +469,15 @@ public sealed class GraphBuilder
                         memberId = $"{baseId}#{suffix++}";
                     }
 
+                    if (nodeKind == NodeType.Constructor && memberId == baseId)
+                    {
+                        _memberIdAliases[$"{typeId}#{member.Name}"] = memberId;
+                    }
+
                     _graph.AddNode(new GraphNode
                     {
                         Id = memberId,
-                        Type = NodeType.Method,
+                        Type = nodeKind.Value,
                         Name = member.Name,
                         FilePath = file.RelativePath,
                         Project = _graph.GetNode(typeId).Project,
@@ -241,17 +489,42 @@ public sealed class GraphBuilder
                             ["isPublic"] = member.IsPublic,
                             ["startLine"] = member.StartLine,
                             ["attributes"] = member.Attributes,
+                            // design §3.2: the walker already extracted the whole region; the builder used
+                            // to drop it, which is the depth loss this slice closes.
+                            ["startColumn"] = member.StartColumn,
+                            ["endLine"] = member.EndLine,
+                            ["endColumn"] = member.EndColumn,
                         },
                     });
 
-                    if (!_methodsByName.TryGetValue(member.Name, out var methodsList))
+                    // Only the callable kinds feed call-target resolution; adding property nodes to this
+                    // index would silently re-order the existing candidate pools (design §9.3).
+                    if (nodeKind is NodeType.Method or NodeType.Constructor)
                     {
-                        methodsList = [];
-                        _methodsByName[member.Name] = methodsList;
+                        if (!_methodsByName.TryGetValue(member.Name, out var methodsList))
+                        {
+                            methodsList = [];
+                            _methodsByName[member.Name] = methodsList;
+                        }
+
+                        methodsList.Add(memberId);
                     }
 
-                    methodsList.Add(memberId);
-                    AddEdge(typeId, memberId, EdgeType.Contains, Confidence.Observed, "member-declaration", $"{file.RelativePath}:{member.StartLine}");
+                    AddEdge(
+                        typeId,
+                        memberId,
+                        EdgeType.Contains,
+                        Confidence.Observed,
+                        "member-declaration",
+                        $"{file.RelativePath}:{member.StartLine}",
+                        site: new SourceLocation
+                        {
+                            RelativePath = file.RelativePath,
+                            StartLine = member.StartLine,
+                            StartColumn = member.StartColumn,
+                            EndLine = member.EndLine,
+                            EndColumn = member.EndColumn,
+                        });
                 }
             }
         }
@@ -483,6 +756,13 @@ public sealed class GraphBuilder
             {
                 return memberId;
             }
+
+            // ADR-010 D2: a fact written inside a constructor body names the type, not "#ctor", so the
+            // declaration-name form is mapped onto the reserved constructor id.
+            if (_memberIdAliases.TryGetValue(memberId, out var aliased) && _memberIds.Contains(aliased))
+            {
+                return aliased;
+            }
         }
 
         return typeId;
@@ -524,6 +804,19 @@ public sealed class GraphBuilder
         return _typesByName.TryGetValue(simpleName, out var ids) && ids.Count > 0 ? ids[0] : null;
     }
 
+    /// <summary>
+    /// Emits an edge. <paramref name="confidenceScore"/> and <paramref name="site"/> are additive optional
+    /// parameters: no existing call site changes meaning.
+    /// </summary>
+    /// <remarks>
+    /// ADR-011 D3/D4: every edge now records the producing analyzer and, on the snapshot path, the build
+    /// timestamp. None of the three new columns (Analyzer, CreatedAt, Site) is an input to any id formula
+    /// (ADR-003, AC-75d), so populating them cannot move a relationship or graph identifier.
+    /// TODO(ACE-DC-002 Phase B): the relationship families (references/calls/tests) still carry only the
+    /// derived "path:line" string in <c>Location</c>. Their structured <c>Site</c> is filled by the
+    /// <c>IRelationshipExtractor</c> move, which owns the invocation/creation regions needed for it
+    /// (design §1.4, task contract item 3) — populating it here would duplicate the extractor.
+    /// </remarks>
     private void AddEdge(
         string sourceId,
         string targetId,
@@ -531,7 +824,8 @@ public sealed class GraphBuilder
         Confidence confidence,
         string evidence,
         string? location,
-        double? confidenceScore = null)
+        double? confidenceScore = null,
+        SourceLocation? site = null)
     {
         if (sourceId == targetId || !_edgeKeys.Add((sourceId, targetId, type)))
         {
@@ -547,6 +841,9 @@ public sealed class GraphBuilder
             ConfidenceScore = confidenceScore ?? (confidence == Confidence.Inferred ? CallConfidenceScore : 1.0),
             Evidence = evidence,
             Location = location,
+            Analyzer = AnalyzerId,
+            CreatedAt = _edgeCreatedAt,
+            Site = site,
         });
     }
 
@@ -581,12 +878,55 @@ public sealed class GraphBuilder
         return null;
     }
 
+    /// <summary>
+    /// Maps a syntactic type kind onto a graph node type.
+    /// </summary>
+    /// <remarks>
+    /// ADR-010 D3 wanted "exhaustive switch, no default, so appending a kind fails the build". That mechanism
+    /// is not available for a C# switch <i>expression</i> over an enum: the compiler requires a catch-all for
+    /// unnamed enum values (CS8524) and this project builds with TreatWarningsAsErrors, so the arms below are
+    /// explicit for every declared <see cref="TypeKind"/> and the enforcement moves to the ADR's fallback class
+    /// — the parity tests in <c>Ace.Core.Tests/Graph/NodeTypeParityTests.cs</c> enumerate
+    /// <c>Enum.GetValues&lt;NodeType&gt;()</c> and fail if a new member is left unclassified.
+    /// </remarks>
     private static NodeType MapNodeType(TypeKind kind) => kind switch
     {
         TypeKind.Interface => NodeType.Interface,
         TypeKind.Record => NodeType.Record,
+        // ADR-010 D1/D2: the parser distinguished these all along; the builder used to fold them into Class.
+        TypeKind.Struct => NodeType.Struct,
+        TypeKind.Enum => NodeType.Enum,
+        TypeKind.Class => NodeType.Class,
+        // ADR-010 D1: a Delegate NodeType is not appended in this slice, so delegates keep today's Class
+        // typing. The decision is explicit here rather than hidden in the catch-all below.
+        TypeKind.Delegate => NodeType.Class,
         _ => NodeType.Class,
     };
+
+    /// <summary>
+    /// Maps a declared member kind onto the node type it produces, or <c>null</c> when the member stays
+    /// metadata on its owning type node. Same exhaustiveness note as <see cref="MapNodeType"/>.
+    /// </summary>
+    private static NodeType? MapMemberNodeType(MemberKind kind) => kind switch
+    {
+        MemberKind.Method => NodeType.Method,
+        MemberKind.Constructor => NodeType.Constructor,
+        MemberKind.Property => NodeType.Property,
+        // ADR-010 D1: fields, events, delegate members and enum values are not nodes (Field is deferred).
+        MemberKind.Field => null,
+        MemberKind.Event => null,
+        MemberKind.Delegate => null,
+        MemberKind.EnumMember => null,
+        _ => null,
+    };
+
+    /// <summary>
+    /// ADR-010 D7 member gate. With the shipped <see cref="MemberInclusionMode.Public"/> default a member
+    /// becomes a node only when public, which reproduces today's method/constructor set exactly and adds
+    /// public properties; <see cref="MemberInclusionMode.All"/> also admits non-public ones.
+    /// </summary>
+    private bool IncludesMember(MemberInfo member)
+        => _memberInclusion == MemberInclusionMode.All || member.IsPublic;
 
     /// <summary>Reduces a declared type text to a simple type name ("Customer?[]" → "Customer").</summary>
     private static string SimplifyTypeName(string? typeText)

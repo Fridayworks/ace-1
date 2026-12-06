@@ -54,10 +54,13 @@ public sealed class NoVisualizationDependencyTests
         var bannedPattern = new Regex(@"(?i)cytoscape|three\.js|renderer|layout(?!\w)|colour|position(?!s\b)");
 
         // m-1: Extend scope to include Models/GraphModel.cs (REQ-DC001-22 AC1)
+        // ACE-DC-002 (design §1.2 DC2-C8, gap G-20): Extraction/ is the new persistence-adjacent folder
+        // that carries SourceLocation/Site vocabulary, so it joins the guard in the same commit.
         var scanDirs = new[]
         {
             Path.Combine(RepoRoot, "src", "Ace.Core", "Graph"),
             Path.Combine(RepoRoot, "src", "Ace.Core", "Models"),
+            Path.Combine(RepoRoot, "src", "Ace.Core", "Extraction"),
         };
 
         foreach (var dir in scanDirs)
