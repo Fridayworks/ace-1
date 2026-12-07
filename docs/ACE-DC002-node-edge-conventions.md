@@ -32,7 +32,8 @@ Hierarchy anchors added by DC-002 (ADR-013 D2/D3) — deliberately **outside** t
 
 ```
 repo:                    # Repository node — path-free anchor, so GraphId cannot be machine-dependent
-sln:{fileName}           # Solution node, e.g. sln:SampleRepo.sln — grouping metadata
+sln:{SolutionName}       # Solution node — the .sln file name with the extension stripped, e.g.
+                         # SampleRepo.sln -> sln:SampleRepo (SlnInfo.SolutionName). Grouping metadata.
                          # Traversal rule: walk `repo:` CONTAINS for the true tree; `sln:` edges are
                          # secondary membership (a project has both a repo: and possibly a sln: parent).
 ```

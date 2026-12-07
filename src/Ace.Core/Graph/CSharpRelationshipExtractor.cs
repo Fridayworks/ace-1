@@ -223,7 +223,9 @@ internal sealed class CSharpRelationshipExtractor : IRelationshipExtractor
                     outcome.TypeId,
                     edgeType,
                     confidence,
-                    ScoreFor(confidence, GraphBuilder.CallConfidenceScore),
+                    // ADR-008 D1 / design §4.1: a name-index fallback is Inferred at the name-index score
+                    // (0.9), exactly like the other type-reference families — not the CALLS heuristic (0.6).
+                    ScoreFor(confidence, NameIndexConfidenceScore),
                     EvidenceFor(BaseListEvidence, outcome.Tier),
                     GraphSites.Create(entry.RelativePath, entry.Type.StartLine),
                     UnresolvedReason: null));

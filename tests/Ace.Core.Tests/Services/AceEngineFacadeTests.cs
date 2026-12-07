@@ -639,6 +639,67 @@ public sealed class AceEngineFacadeTests : IDisposable
     }
 
     [Fact]
+    public async Task LoadSession_IncompletePersistedSnapshot_IsNeverReusedAsAuthoritative()
+    {
+        // RCA R4 (ADR-012 D5): a persisted artefact that reports itself incomplete is NEVER reused as if it
+        // were whole. The SampleRepo fixture is honestly incomplete (LegacyNotes.cs -> UnsupportedSyntax),
+        // so: the incompleteness persists to disk, the artefact is unhealthy (not authoritative), and a
+        // fresh facade flags it stale and retries rather than silently reusing it.
+        var repo = TestPaths.CreateTempCopyOfFixture("SampleRepo");
+        try
+        {
+            var facade = new AceEngineFacade();
+            var first = await facade.GetStatusAsync(repo);
+            var graphPath = Path.Combine(repo, ".ace", "graph.json");
+            Assert.True(File.Exists(graphPath));
+
+            // Self-describing gaps survive the save/load round-trip (ADR-012: persisted, not in-memory only).
+            using (var doc = JsonDocument.Parse(File.ReadAllText(graphPath)))
+            {
+                var completeness = doc.RootElement.GetProperty("metadata").GetProperty("completeness");
+                Assert.False(completeness.GetProperty("isComplete").GetBoolean(),
+                    "SampleRepo graph must persist as incomplete (deliberate fixture defect)");
+            }
+
+            // R4 core: incomplete => never presented as authoritative.
+            Assert.NotNull(first.Completeness);
+            Assert.False(first.Completeness!.IsComplete);
+            Assert.False(first.Healthy);
+            Assert.Contains("incomplete", first.DegradedReason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+            // A fresh process instance does not reuse the incomplete artefact as whole: the bounded
+            // RetryIncomplete gate flags it stale and re-analyses it (contrast the complete-artefact
+            // reuse test, where a fresh facade reports Stale == false).
+            var facade2 = new AceEngineFacade();
+            var reloadA = await facade2.GetStatusAsync(repo);
+            Assert.True(reloadA.Stale, "an incomplete artefact is retried, not reused as authoritative");
+            Assert.False(reloadA.Healthy);
+
+            // D-3: the retry is bounded, so consecutive loads of the same unchanged revision do not loop
+            // full rebuilds — the persisted timestamp is stable across the second call in one process.
+            DateTime builtAfterFirst;
+            using (var doc = JsonDocument.Parse(File.ReadAllText(graphPath)))
+            {
+                builtAfterFirst = doc.RootElement.GetProperty("metadata")
+                    .GetProperty("builtAtUtc").GetDateTime();
+            }
+
+            var reloadB = await facade2.GetStatusAsync(repo);
+            Assert.False(reloadB.Healthy); // still genuinely incomplete after the bounded retry
+            using (var doc = JsonDocument.Parse(File.ReadAllText(graphPath)))
+            {
+                var builtAfterSecond = doc.RootElement.GetProperty("metadata")
+                    .GetProperty("builtAtUtc").GetDateTime();
+                Assert.Equal(builtAfterFirst, builtAfterSecond); // no second rebuild => retry bounded
+            }
+        }
+        finally
+        {
+            TestPaths.DeleteDirectoryQuietly(repo);
+        }
+    }
+
+    [Fact]
     public async Task LoadSession_RevisionMismatch_MarksStaleAndRebuilds()
     {
         // M-9: A graph.json with wrong repositoryRevision triggers stale → rebuild
