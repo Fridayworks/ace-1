@@ -5,6 +5,7 @@ using System.Text;
 using Ace.Core.Configuration;
 using Ace.Core.Discovery;
 using Ace.Core.Engines;
+using Ace.Core.Extraction;
 using Ace.Core.Graph;
 using Ace.Core.Indexing;
 using Ace.Core.Models;
@@ -66,7 +67,65 @@ public sealed record AceStatus
 
     /// <summary>Persisted graph-schema version (NFR-13, ADR-004).</summary>
     public int SchemaVersion { get; init; }
+
+    /// <summary>
+    /// ACE-DC-002 (design §6.1, AC-75a): false when the latest build was rejected at normalisation or
+    /// produced a provably incomplete graph. Purely additive; <see cref="Indexed"/> keeps its exact present
+    /// meaning, because "the index exists" is not the same claim as "the graph is sound" (AC-75c).
+    /// </summary>
+    public bool Healthy { get; init; } = true;
+
+    /// <summary>Why <see cref="Healthy"/> is false, or <c>null</c> when the build is sound (RCA R3).</summary>
+    public string? DegradedReason { get; init; }
+
+    /// <summary>Derived completeness of the current build, or <c>null</c> for a pre-DC-002 artefact (ADR-012 D5).</summary>
+    public AnalysisCompleteness? Completeness { get; init; }
+
+    /// <summary>
+    /// Exact per-category diagnostic counts of the current build (ADR-012 D6: counts are exact even though
+    /// the persisted samples are capped). Keyed by the diagnostic's own label so JSON stays readable.
+    /// </summary>
+    public IReadOnlyDictionary<string, int> DiagnosticCounts { get; init; } = new Dictionary<string, int>();
 }
+
+/// <summary>
+/// A snapshot the pipeline refused to build (design §4.3, RCA R3). Replaces the pre-DC-002
+/// <c>catch (GraphIntegrityException) { return (null, null); }</c>, which lost the reason and let status
+/// report success for an artefact that was never written. Carried on the session and re-surfaced on every
+/// subsequent status call until a build succeeds; the previous artefact is never auto-deleted (NFR-04).
+/// </summary>
+/// <param name="Category">Diagnostic category of the rejection (always an extraction/persist failure).</param>
+/// <param name="Reason">Human-readable reason, including the offending-relationship count.</param>
+/// <param name="GraphIdAttempted">The identity the rejected build would have had, when one was computed.</param>
+public sealed record SnapshotRejection(
+    ExtractionDiagnosticCategory Category,
+    string Reason,
+    string? GraphIdAttempted)
+{
+    /// <summary>Projects the rejection into the run's diagnostic ledger, so counts stay honest (§4.3).</summary>
+    /// <returns>The diagnostic the status and diagnostics surfaces report.</returns>
+    public ExtractionDiagnostic ToDiagnostic()
+        => new(Category, "error", "persist", null, 0, 0, Reason, null, 1);
+}
+
+/// <summary>
+/// Read model behind the diagnostics surface (design §4.7, §6.2 payload
+/// <c>{ completeness, counts, diagnostics[], truncated }</c>). Exposed on the facade only — the MCP tool
+/// and CLI verb are out of scope for this task (design §10 deferrals).
+/// </summary>
+/// <param name="Found">False when no build outcome is recorded for the repository yet.</param>
+/// <param name="Completeness">Derived completeness, when known.</param>
+/// <param name="Diagnostics">Capped samples in the persisted stable order (ADR-012 D6).</param>
+/// <param name="Counts">Exact per-category counts, independent of the sample cap.</param>
+/// <param name="Truncated">True when the sample list was clipped by the per-category cap.</param>
+/// <param name="Rejection">The typed normalisation rejection, when the last build was refused (R3).</param>
+public sealed record GraphDiagnosticsReport(
+    bool Found,
+    AnalysisCompleteness? Completeness,
+    IReadOnlyList<ExtractionDiagnostic> Diagnostics,
+    IReadOnlyDictionary<string, int> Counts,
+    bool Truncated,
+    SnapshotRejection? Rejection);
 
 /// <summary>Result of an explicit graph build.</summary>
 public sealed record GraphBuildInfo
@@ -79,6 +138,21 @@ public sealed record GraphBuildInfo
 
     /// <summary>Where the graph was persisted (repository-relative convention: .ace/graph.json).</summary>
     public required string PersistedPath { get; init; }
+
+    /// <summary>Derived completeness of this build (design §6.1), or <c>null</c> when it was refused.</summary>
+    public AnalysisCompleteness? Completeness { get; init; }
+
+    /// <summary>Exact per-category diagnostic counts of this build (ADR-012 D6).</summary>
+    public IReadOnlyDictionary<string, int> DiagnosticCounts { get; init; } = new Dictionary<string, int>();
+
+    /// <summary>Per-stage wall-clock durations in execution order (REQ-DC002-13).</summary>
+    public IReadOnlyDictionary<string, long> StageDurations { get; init; } = new Dictionary<string, long>();
+
+    /// <summary>
+    /// The field that finally distinguishes "built" from "built <i>and saved</i>" — R3's root confusion.
+    /// False when the snapshot was rejected, so no caller can read a successful build as a durable one.
+    /// </summary>
+    public bool Persisted { get; init; }
 }
 
 /// <summary>
@@ -92,8 +166,10 @@ public sealed class AceEngineFacade
 {
     private readonly IFileSystemService _fileSystem;
     private readonly ILogger<AceEngineFacade> _logger;
-    private readonly JsonGraphStore _graphStore;
+    private readonly IGraphRepository _graphStore;
     private readonly IGitService _gitService;
+    private readonly IGraphNormalizer _graphNormalizer;
+    private readonly IGraphAssembler? _graphAssembler;
 
     private readonly ImpactEngine _impactEngine;
     private readonly RiskEngine _riskEngine;
@@ -106,6 +182,16 @@ public sealed class AceEngineFacade
     private readonly ConcurrentDictionary<string, Lazy<Task<RepoSession>>> _sessions =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// R4 boundedness (design §4.5): "a permanently-partial repository retries <b>once per revision</b>, not
+    /// on every command". Keyed by repository root, valued by the <c>(revision, analyzerVersion)</c> pair for
+    /// which an incomplete-retry was already performed. In-process state on purpose: the facade is the
+    /// long-lived per-repository owner (one instance per MCP server / CLI invocation), so the bound cannot
+    /// reintroduce a rebuild-per-command performance defect, and nothing durable is asserted from it.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, string> _incompleteRetryMarks =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private static readonly EdgeType[] DependencyEdgeTypes =
     [
         EdgeType.References,
@@ -116,12 +202,25 @@ public sealed class AceEngineFacade
         EdgeType.Uses,
     ];
 
-    public AceEngineFacade(IFileSystemService? fileSystem = null, ILogger<AceEngineFacade>? logger = null, IGitService? gitService = null)
+    public AceEngineFacade(
+        IFileSystemService? fileSystem = null,
+        ILogger<AceEngineFacade>? logger = null,
+        IGitService? gitService = null,
+        IGraphRepository? graphRepository = null,
+        IGraphNormalizer? graphNormalizer = null,
+        IGraphAssembler? graphAssembler = null)
     {
         _fileSystem = fileSystem ?? new FileSystemService();
         _logger = logger ?? NullLogger<AceEngineFacade>.Instance;
-        _graphStore = new JsonGraphStore(_fileSystem);
+        // Design §6.1 row 4: stage 7 is an optional collaborator, null-defaulting to the existing store.
+        _graphStore = graphRepository ?? new JsonGraphStore(_fileSystem);
         _gitService = gitService ?? new GitService(new ProcessService());
+        // Stages 5 and 6 are injectable for the same reason: they are the seams where an integrity rejection
+        // is born, so the R3 degraded-status path must be reachable from a test without corrupting a
+        // repository. Both are additive trailing optional parameters — every existing call site keeps
+        // compiling (NFR-03 / AC-12c), and the null defaults are the production composition.
+        _graphNormalizer = graphNormalizer ?? new DefaultGraphNormalizer();
+        _graphAssembler = graphAssembler;
 
         _impactEngine = new ImpactEngine();
         _riskEngine = new RiskEngine();
@@ -173,12 +272,48 @@ public sealed class AceEngineFacade
             GraphId = session.GraphSnapshot?.GraphId,
             RepositoryRevision = session.GraphSnapshot?.Metadata.RepositoryRevision,
             SchemaVersion = session.GraphSnapshot?.Metadata.SchemaVersion ?? GraphSchema.CurrentVersion,
+            // ACE-DC-002 §6.1: additive. Indexed above keeps its exact DC-001 meaning (AC-75c).
+            Healthy = IsHealthy(session),
+            DegradedReason = DegradedReasonOf(session),
+            Completeness = session.Completeness,
+            DiagnosticCounts = DiagnosticCountsOf(session),
         };
 
         _logger.LogInformation(
-            "ACE {Operation} repository={Repository} durationMs={DurationMs} nodes={NodeCount} edges={EdgeCount}",
-            "status", session.RootPath, stopwatch.ElapsedMilliseconds, status.NodeCount, status.EdgeCount);
+            "ACE {Operation} repository={Repository} durationMs={DurationMs} nodes={NodeCount} edges={EdgeCount} diagnostics={DiagnosticCount}",
+            "status", session.RootPath, stopwatch.ElapsedMilliseconds, status.NodeCount, status.EdgeCount,
+            session.Diagnostics.Count);
         return status;
+    }
+
+    /// <summary>
+    /// Capped diagnostic samples plus exact counts of the current build (design §4.7). Reads the live run
+    /// result when this session built a graph, otherwise the persisted metadata block of the reused snapshot
+    /// (§4.6: completeness and diagnostics are inline in <c>graph.json</c>, never a second artefact).
+    /// </summary>
+    /// <param name="repositoryPath">Repository path to report on.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A report with <c>Found=false</c> when no build outcome exists yet; never an exception.</returns>
+    public async Task<GraphDiagnosticsReport> GetGraphDiagnosticsAsync(
+        string repositoryPath,
+        CancellationToken cancellationToken = default)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        var session = await GetSessionAsync(repositoryPath).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var report = new GraphDiagnosticsReport(
+            Found: session.Run is not null || session.GraphSnapshot is not null || session.Rejection is not null,
+            Completeness: session.Completeness,
+            Diagnostics: session.Diagnostics,
+            Counts: DiagnosticCountsOf(session),
+            Truncated: session.Completeness?.DiagnosticsTruncated ?? false,
+            Rejection: session.Rejection);
+
+        _logger.LogInformation(
+            "ACE {Operation} repository={Repository} durationMs={DurationMs} diagnostics={DiagnosticCount}",
+            "graph_diagnostics", session.RootPath, stopwatch.ElapsedMilliseconds, report.Diagnostics.Count);
+        return report;
     }
 
     // ------------------------------------------------------------- graph
@@ -202,11 +337,18 @@ public sealed class AceEngineFacade
             EdgeCount = graph.GetEdges().Count,
             DurationMs = stopwatch.ElapsedMilliseconds,
             PersistedPath = JsonGraphStore.GetGraphPath(session.RootPath, session.Options.IndexPath),
+            // §6.1: the additive fields. Persisted=false is the honest answer when the snapshot was refused,
+            // which is precisely the "built" vs "built and saved" confusion R3 was filed against.
+            Completeness = session.Completeness,
+            DiagnosticCounts = DiagnosticCountsOf(session),
+            StageDurations = StageDurationsOf(session),
+            Persisted = session.Persisted,
         };
 
         _logger.LogInformation(
-            "ACE {Operation} repository={Repository} durationMs={DurationMs} nodes={NodeCount} edges={EdgeCount}",
-            "graph_build", session.RootPath, info.DurationMs, info.NodeCount, info.EdgeCount);
+            "ACE {Operation} repository={Repository} durationMs={DurationMs} nodes={NodeCount} edges={EdgeCount} diagnostics={DiagnosticCount}",
+            "graph_build", session.RootPath, info.DurationMs, info.NodeCount, info.EdgeCount,
+            session.Diagnostics.Count);
         return info;
     }
 
@@ -574,7 +716,7 @@ public sealed class AceEngineFacade
         RelationshipGraph? loadedSnapshot;
         try
         {
-            loadedSnapshot = _graphStore.LoadGraph(root, policy, options.IndexPath);
+            loadedSnapshot = _graphStore.Load(root, policy, options.IndexPath);
         }
         catch (GraphIntegrityException ex)
         {
@@ -587,13 +729,24 @@ public sealed class AceEngineFacade
         var revisionStale = loadedSnapshot is not null &&
                             !string.Equals(loadedSnapshot.Metadata.RepositoryRevision, currentRevision, StringComparison.Ordinal);
 
+        // RCA R4 (design §4.5): a persisted artefact used to be self-certifying. Two additive terms make
+        // completeness participate in staleness — a partial graph cannot be reused as if it were whole, and
+        // a DC-001-era graph (no completeness block) is <i>unknown</i>, which is deliberately not "complete"
+        // (ADR-012 D5). No new loader gate: both terms feed the existing rebuild predicate (ADR-016 D5).
+        var persistedCompleteness = loadedSnapshot?.Metadata.Completeness;
+        var incompleteStale = persistedCompleteness is { IsComplete: false } && options.RetryIncomplete;
+        var unknownCompleteness = loadedSnapshot is not null && persistedCompleteness is null;
+        var completenessStale = (incompleteStale || unknownCompleteness) &&
+                                MayRetryIncomplete(root, currentRevision);
+
         var persistedGraph = loadedSnapshot?.UnderlyingGraph;
 
         var needsRebuild = previous is null
                            || persistedGraph is null
                            || !string.Equals(previous.AnalyzerVersion, RepositoryIndex.CurrentAnalyzerVersion, StringComparison.Ordinal)
                            || updateResult.Diff.ChangedCount > 0
-                           || revisionStale;
+                           || revisionStale
+                           || completenessStale;
 
         // "Stale" means persisted artifacts existed but were out of date; a first-time
         // build is not staleness.
@@ -601,7 +754,8 @@ public sealed class AceEngineFacade
                        (persistedGraph is null ||
                         !string.Equals(previous.AnalyzerVersion, RepositoryIndex.CurrentAnalyzerVersion, StringComparison.Ordinal) ||
                         updateResult.Diff.ChangedCount > 0 ||
-                        revisionStale);
+                        revisionStale ||
+                        completenessStale);
 
         var session = new RepoSession
         {
@@ -643,122 +797,267 @@ public sealed class AceEngineFacade
         return session;
     }
 
+    /// <summary>
+    /// The production extraction path (design §5.1 steps 5–6, §6.1 row 5, task item 3). Content is read in
+    /// parallel here — the orchestrator owns no threading (§2.4 bullet 3) — and the approved pipeline runs
+    /// end to end. This replaces the two expressions the defect was filed against
+    /// (<c>new CSharpAnalyzer()</c> and <c>new GraphBuilder().Build(...)</c>), so <see cref="GraphExtractor"/>
+    /// is the only graph-producing implementation in the product rather than a parallel one.
+    /// </summary>
     private ICodeGraph BuildAndPersistGraph(string root, AceOptions options, DiscoveryResult discovery, RepoSession session)
     {
-        var analyzer = new CSharpAnalyzer();
-        var sourceFiles = discovery.Files
-            .Where(file => file.Category is FileCategory.Source or FileCategory.Test)
+        var projection = ExtractionOptions.From(options);
+        var content = ReadContents(discovery, session, options);
+
+        // Cache hit is the normal case; the direct read keeps a file the pre-read did not cover (a category
+        // outside source/test/project/solution) analysable instead of being silently counted as skipped.
+        string? Read(DiscoveredFile file) =>
+            content.TryGetValue(file.RelativePath, out var text) ? text : ReadOne(file, session);
+
+        var identity = RepositoryIdentity.Create(
+            root,
+            session.ResolvedRevision ?? ResolveRepositoryRevision(root, session.Index, options));
+        ICodeGraph? rejectedGraph = null;
+
+        var extractor = new GraphExtractor(
+            new ProjectFileExtractor(Read),
+            new CSharpAnalyzer(),
+            new CSharpRelationshipExtractor(projection.MemberInclusion),
+            _graphAssembler ?? new GraphBuilder(projection.MemberInclusion),
+            _graphNormalizer,
+            projection)
+        {
+            ReadContent = Read,
+            OnGraphRejected = (graph, _) => rejectedGraph = graph,
+        };
+
+        ExtractionRunResult run;
+        try
+        {
+            run = extractor.RunAsync(discovery, identity).GetAwaiter().GetResult();
+        }
+        catch (GraphIntegrityException ex)
+        {
+            // R3 (§4.3): the reason survives as data, the session degrades to the raw graph so legacy
+            // queries keep working (NFR-10), and nothing is persisted. Pre-DC-002 this returned (null, null)
+            // and GetStatusAsync still reported Indexed=true — "the user sees success, no graph exists".
+            session.Rejection = RejectionFrom(ex);
+            session.Persisted = false;
+            _logger.LogWarning(ex, "Graph snapshot rejected; session degrades to the raw graph");
+            return rejectedGraph ?? new InMemoryCodeGraph();
+        }
+
+        session.Run = run;
+        session.Rejection = null;
+        return run.Graph.UnderlyingGraph;
+    }
+
+    /// <summary>
+    /// Reads every file the pipeline can ask for, once, in parallel (§5.1 step 5: MaxParallelism + per-file
+    /// try/catch). A read failure is recorded in <c>session.ParseFailures</c> — which is what feeds
+    /// <c>status.FailedFiles</c> today, so its DC-001 meaning is preserved (DC2-C9: <i>diagnostics</i> never
+    /// populate that field; an I/O failure still does) — and returned as <c>null</c>, which the pipeline
+    /// counts as a skip rather than dropping silently.
+    /// </summary>
+    private Dictionary<string, string?> ReadContents(DiscoveryResult discovery, RepoSession session, AceOptions options)
+    {
+        var targets = discovery.Files
+            .Where(file => file.Category is FileCategory.Source or FileCategory.Test
+                                        or FileCategory.Project or FileCategory.Solution)
             .ToList();
 
-        var analyzed = new ConcurrentBag<AnalyzedFile>();
+        var cache = new ConcurrentDictionary<string, string?>(StringComparer.Ordinal);
         var parallelOptions = new ParallelOptions
         {
             MaxDegreeOfParallelism = AceOptions.ClampParallelism(options.MaxParallelism),
         };
+        Parallel.ForEach(targets, parallelOptions, file => cache[file.RelativePath] = ReadOne(file, session));
 
-        Parallel.ForEach(sourceFiles, parallelOptions, file =>
-        {
-            try
-            {
-                var content = _fileSystem.ReadAllText(file.FullPath);
-                var analysis = analyzer.AnalyzeAsync(file.RelativePath, content).GetAwaiter().GetResult();
-                analyzed.Add(new AnalyzedFile(file.RelativePath, analysis));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Per-file failure isolation (§17): record and continue.
-                session.ParseFailures[file.RelativePath] = ex.Message;
-                _logger.LogWarning("Failed to parse {File}: {Error}", file.RelativePath, ex.Message);
-            }
-        });
+        return new Dictionary<string, string?>(cache, StringComparer.Ordinal);
+    }
 
-        var projects = new List<CsprojInfo>();
-        foreach (var projectFile in discovery.Files.Where(file => file.Category == FileCategory.Project))
+    private string? ReadOne(DiscoveredFile file, RepoSession session)
+    {
+        try
         {
-            try
-            {
-                var content = _fileSystem.ReadAllText(projectFile.FullPath);
-                if (CsprojInfo.TryParse(projectFile.RelativePath, content) is { } info)
-                {
-                    projects.Add(info);
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                session.ParseFailures[projectFile.RelativePath] = ex.Message;
-            }
+            return _fileSystem.ReadAllText(file.FullPath);
         }
-
-        var graph = new GraphBuilder().Build(
-            analyzed.OrderBy(file => file.RelativePath, StringComparer.Ordinal).ToList(),
-            projects);
-
-        // M-8: do NOT save ICodeGraph here — AttachSnapshot(forcePersist: true) persists
-        // the RelationshipGraph (which includes all nodes/edges + metadata) in a single write.
-        return graph;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            session.ParseFailures[file.RelativePath] = ex.Message;
+            _logger.LogWarning("Failed to read {File}: {Error}", file.RelativePath, ex.Message);
+            return null;
+        }
     }
 
     /// <summary>
-    /// Builds (and optionally persists) the <see cref="RelationshipGraph"/> snapshot for a session
-    /// and binds a <see cref="GraphQueryService"/> to it (T6, ADR-002/ADR-006).
-    /// M-7 / N-2: snapshot construction goes through <see cref="BuildSnapshotSafely"/>, which
-    /// absorbs a <see cref="GraphIntegrityException"/> and leaves the session on the raw graph
-    /// (NFR-10) instead of failing the load.
+    /// Builds (and optionally persists) the <see cref="RelationshipGraph"/> snapshot for a session and binds
+    /// a <see cref="GraphQueryService"/> to it (design §5.1 step 6, T6, ADR-002/ADR-006).
+    /// Phase B: the snapshot is <i>the pipeline's own</i> stage-6 output, so attaching never re-normalises
+    /// (N-1's one-pass rule) and a refused build is reported as data instead of being absorbed into a null.
     /// </summary>
     private void AttachSnapshot(RepoSession session, bool forcePersist)
     {
-        // Use pre-resolved revision from LoadSession when available (M-9 optimisation)
-        var revision = session.ResolvedRevision
-                       ?? ResolveRepositoryRevision(session.RootPath, session.Index, session.Options);
-
-        var metadata = new GraphMetadata
+        var run = session.Run;
+        if (run is null)
         {
-            GraphId = string.Empty, // recomputed by RelationshipGraph.Create (ADR-003)
-            RepositoryRoot = session.RootPath,
-            RepositoryRevision = revision,
-            AnalyzerVersion = RepositoryIndex.CurrentAnalyzerVersion,
-            SchemaVersion = GraphSchema.CurrentVersion,
-            BuiltAtUtc = DateTime.UtcNow,
-        };
+            // Nothing was built by this session, or the build was refused (§4.3). Do NOT pretend: the
+            // snapshot stays null, any previous artefact is left untouched (NFR-04, no auto-delete), and the
+            // rejection is re-surfaced on every subsequent status call until a build succeeds.
+            session.Persisted = false;
+            return;
+        }
 
-        var (snapshot, query) = BuildSnapshotSafely(session.Graph, metadata, _logger);
-        session.GraphSnapshot = snapshot;
-        session.Query = query;
+        session.GraphSnapshot = run.Graph;
+        session.Query = new GraphQueryService(run.Graph);
 
-        if (forcePersist && snapshot is not null)
+        if (forcePersist)
         {
-            // Persist with the metadata block so subsequent loads can detect staleness (REQ-DC001-40/41).
-            _graphStore.Save(snapshot, session.RootPath, session.Options.IndexPath);
+            // The metadata block carries completeness + capped diagnostics (§4.6), so a later load can
+            // detect an incomplete artefact instead of trusting it (RCA R4).
+            _graphStore.Save(run.Graph, session.RootPath, session.Options.IndexPath);
+            session.Persisted = true;
         }
     }
 
     /// <summary>
-    /// Builds the <see cref="RelationshipGraph"/> snapshot and its <see cref="GraphQueryService"/>,
-    /// absorbing a <see cref="GraphIntegrityException"/> as a loader rejection (M-7 / NFR-10):
-    /// both outputs are null and the session keeps serving the raw <see cref="ICodeGraph"/> while
-    /// legacy queries continue to work.
-    /// Internal so the defensive branch is unit-testable with a graph no analyzer would ever emit
-    /// (a dangling edge) — N-2.
+    /// Converts an integrity rejection into the typed outcome design §4.3 requires, keeping the reason and
+    /// the offending-relationship count instead of dropping them. Internal and pure so the defensive branch
+    /// stays unit-testable with a graph no analyzer would ever emit (a dangling edge) — the N-2 intent.
     /// </summary>
-    internal static (RelationshipGraph? Snapshot, GraphQueryService? Query) BuildSnapshotSafely(
-        ICodeGraph graph,
-        GraphMetadata metadata,
-        ILogger logger)
+    /// <param name="exception">The rejection thrown by stage 6.</param>
+    /// <param name="graphIdAttempted">Identity of the refused build, when one was computed.</param>
+    /// <returns>The rejection to store on the session and surface through status.</returns>
+    internal static SnapshotRejection RejectionFrom(GraphIntegrityException exception, string? graphIdAttempted = null)
     {
-        ArgumentNullException.ThrowIfNull(graph);
-        ArgumentNullException.ThrowIfNull(metadata);
-        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(exception);
+        var offenders = exception.OffendingRelationships.Count;
+        return new SnapshotRejection(
+            ExtractionDiagnosticCategory.ExtractionFailure,
+            $"referential-integrity gate refused {offenders} edge(s) referencing unknown nodes " +
+            $"[{string.Join(", ", exception.OffendingRelationships.Take(5))}{(offenders > 5 ? ", …" : string.Empty)}]",
+            graphIdAttempted);
+    }
 
-        try
+    /// <summary>
+    /// R4 bound (design §4.5): whether the incomplete-retry term may fire, recording the attempt so a
+    /// permanently-partial repository retries <b>once per revision</b> rather than on every command —
+    /// otherwise the fix trades R4 for a new performance defect.
+    /// </summary>
+    private bool MayRetryIncomplete(string root, string revision)
+    {
+        var mark = revision + "|" + RepositoryIndex.CurrentAnalyzerVersion;
+        if (_incompleteRetryMarks.TryGetValue(root, out var seen) &&
+            string.Equals(seen, mark, StringComparison.Ordinal))
         {
-            var snapshot = RelationshipGraph.Create(graph, metadata);
-            return (snapshot, new GraphQueryService(snapshot));
+            return false;
         }
-        catch (GraphIntegrityException ex)
+
+        _incompleteRetryMarks[root] = mark;
+        return true;
+    }
+
+    /// <summary>
+    /// AC-75a/AC-75c: sound means "not refused <i>and</i> derived-complete". A refused build, an incomplete
+    /// build and an artefact whose completeness is unknown are all unhealthy — unknown is never complete.
+    /// </summary>
+    private static bool IsHealthy(RepoSession session)
+        => session.Rejection is null && session.Completeness is { IsComplete: true };
+
+    /// <summary>The single reason behind <see cref="AceStatus.Healthy"/> being false, or null (RCA R3/R4).</summary>
+    private static string? DegradedReasonOf(RepoSession session)
+    {
+        if (session.Rejection is { } rejection)
         {
-            logger.LogWarning(ex, "Graph integrity violation during snapshot attachment; using raw graph");
-            return (null, null);
+            return "graph rejected: " + rejection.Reason;
         }
+
+        if (session.Completeness is null)
+        {
+            return "graph completeness unknown (artefact predates ACE-DC-002)";
+        }
+
+        if (session.Completeness.IsComplete)
+        {
+            return null;
+        }
+
+        var c = session.Completeness;
+        return $"analysis incomplete: filesSkipped={c.FilesSkipped}, unsupportedSyntax={c.UnsupportedSyntax}, " +
+            $"unresolvedSymbols={c.UnresolvedSymbols}, missingProjectReferences={c.MissingProjectReferences}, " +
+            $"compilationErrors={c.CompilationErrors}, extractionFailures={c.ExtractionFailures}";
+    }
+
+    /// <summary>
+    /// Exact per-category counts (ADR-012 D6). Taken from <see cref="AnalysisCompleteness"/> whenever it is
+    /// known — the persisted samples are capped, the counts are not — and the rejection adds one
+    /// extraction failure even when no artefact exists to carry it.
+    /// </summary>
+    private static IReadOnlyDictionary<string, int> DiagnosticCountsOf(RepoSession session)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            ["unsupportedSyntax"] = 0,
+            ["unresolvedSymbols"] = 0,
+            ["missingProjectReferences"] = 0,
+            ["compilationErrors"] = 0,
+            ["incompleteSemanticAnalysis"] = 0,
+            ["extractionFailures"] = 0,
+        };
+
+        if (session.Completeness is { } completeness)
+        {
+            counts["unsupportedSyntax"] = completeness.UnsupportedSyntax;
+            counts["unresolvedSymbols"] = completeness.UnresolvedSymbols;
+            counts["missingProjectReferences"] = completeness.MissingProjectReferences;
+            counts["compilationErrors"] = completeness.CompilationErrors;
+            counts["incompleteSemanticAnalysis"] = completeness.IncompleteSemanticAnalysis;
+            counts["extractionFailures"] = completeness.ExtractionFailures;
+            if (session.Rejection is not null)
+            {
+                // The rejection has no run record to carry it (the run never completed), so it is counted
+                // here — otherwise R3's own evidence would be the one thing the ledger lost.
+                counts["extractionFailures"] += 1;
+            }
+        }
+        else
+        {
+            // No completeness block: derive from the samples, which already include the rejection (§4.3).
+            foreach (var diagnostic in session.Diagnostics)
+            {
+                counts[DiagnosticLabel(diagnostic.Category)] += Math.Max(1, diagnostic.Occurrences);
+            }
+        }
+
+        return counts;
+    }
+
+    /// <summary>camelCase JSON label of a diagnostic category, matching the persisted record's member names.</summary>
+    private static string DiagnosticLabel(ExtractionDiagnosticCategory category) => category switch
+    {
+        ExtractionDiagnosticCategory.UnsupportedSyntax => "unsupportedSyntax",
+        ExtractionDiagnosticCategory.UnresolvedSymbol => "unresolvedSymbols",
+        ExtractionDiagnosticCategory.MissingProjectReference => "missingProjectReferences",
+        ExtractionDiagnosticCategory.CompilationError => "compilationErrors",
+        ExtractionDiagnosticCategory.IncompleteSemanticAnalysis => "incompleteSemanticAnalysis",
+        _ => "extractionFailures",
+    };
+
+    /// <summary>Per-stage wall-clock durations in execution order (REQ-DC002-13).</summary>
+    private static IReadOnlyDictionary<string, long> StageDurationsOf(RepoSession session)
+    {
+        if (session.Run is not { } run)
+        {
+            return new Dictionary<string, long>(StringComparer.Ordinal);
+        }
+
+        var durations = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var stage in run.Stages)
+        {
+            durations[stage.StageName] = stage.DurationMs;
+        }
+
+        return durations;
     }
 
     /// <summary>
@@ -1020,6 +1319,40 @@ public sealed class AceEngineFacade
         public string? ResolvedRevision { get; init; }
 
         public ConcurrentDictionary<string, string> ParseFailures { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The pipeline run behind this session's latest build, or <c>null</c> when the session reused a
+        /// persisted artefact instead of building (design §2.3, §4.6).
+        /// </summary>
+        public ExtractionRunResult? Run { get; set; }
+
+        /// <summary>
+        /// Typed rejection of the latest build (design §4.3, RCA R3). Kept until a build succeeds so every
+        /// subsequent status call reports the degradation rather than a silent success.
+        /// </summary>
+        public SnapshotRejection? Rejection { get; set; }
+
+        /// <summary>True when the current snapshot was actually written to disk ("built" ≠ "built and saved").</summary>
+        public bool Persisted { get; set; }
+
+        /// <summary>
+        /// Completeness of the graph this session is serving: the live run when one was built here, otherwise
+        /// the block read back from the reused artefact (§4.6 — inline in graph.json, never a second file).
+        /// </summary>
+        public AnalysisCompleteness? Completeness => Run?.Completeness ?? GraphSnapshot?.Metadata.Completeness;
+
+        /// <summary>
+        /// Diagnostic samples of the graph this session is serving, plus the rejection when the last build was
+        /// refused (a refusal has no run record to carry it, so it would otherwise be the one silent case).
+        /// </summary>
+        public IReadOnlyList<ExtractionDiagnostic> Diagnostics
+        {
+            get
+            {
+                var samples = Run?.Diagnostics ?? GraphSnapshot?.Metadata.Diagnostics ?? [];
+                return Rejection is null ? samples : [.. samples, Rejection.ToDiagnostic()];
+            }
+        }
 
         public IReadOnlyDictionary<string, string> FailedFiles =>
             LastUpdate.FailedFiles
