@@ -296,8 +296,8 @@ public sealed class GraphBuilder : IGraphAssembler, IRelationshipAwareAssembler,
     }
 
     /// <summary>
-    /// Emits one <c>sln:{fileName}</c> node per parsed solution plus the <c>repo: → sln:</c> CONTAINS edge
-    /// (ADR-013 D1/D2, design §3.3).
+    /// Emits one <c>sln:{SolutionName}</c> node per parsed solution (name = file name, extension
+    /// stripped) plus the <c>repo: → sln:</c> CONTAINS edge (ADR-013 D1/D2, design §3.3).
     /// </summary>
     private void AddSolutionNodes()
     {
