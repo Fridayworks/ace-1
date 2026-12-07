@@ -59,7 +59,7 @@ public sealed class GraphTools
         string repositoryPath,
         [Description("Optional project name filter (exact match against GraphNode.Project).")]
         string? project = null,
-        [Description("Optional node-type filter. Valid values: Repository, Solution, Project, Package, Namespace, Class, Interface, Record, Method, Property, Field, Api, Database, Table, StoredProcedure, Test, Configuration.")]
+        [Description("Optional node-type filter. Valid values: Repository, Solution, Project, Package, Namespace, Class, Interface, Record, Method, Property, Field, Api, Database, Table, StoredProcedure, Test, Configuration, Struct, Enum, Constructor.")]
         string[]? nodeTypes = null,
         [Description("Optional relationship (edge) type filter. Valid values: Contains, References, Calls, Implements, Inherits, DependsOn, Uses, Tests, Exposes, Configures, Reads, Writes.")]
         string[]? relationshipTypes = null,
@@ -144,6 +144,14 @@ public sealed class GraphTools
         => ToolInvoker.ExecuteAsync(repositoryPath, async root => await _facade.FindRelationshipPathAsync(
             root, fromId, toId, BuildFilters(null, relationshipTypes, null),
             maxDepth ?? Ace.Core.Graph.GraphQueryService.DefaultMaxDepth, cancellationToken).ConfigureAwait(false));
+
+    [McpServerTool(Name = "ace_graph_diagnostics")]
+    [Description("Report extraction completeness and diagnostics for the repository graph: whether the graph analysis is incomplete, the completeness counters (files discovered/analyzed/skipped, unsupported syntax, unresolved symbols, missing project references, compilation errors, failures), capped diagnostic samples and the last integrity rejection if any (ACE-DC-002, ADR-012 D5).")]
+    public Task<string> GetGraphDiagnostics(
+        [Description("Absolute path to the repository root.")]
+        string repositoryPath,
+        CancellationToken cancellationToken = default)
+        => ToolInvoker.ExecuteAsync(repositoryPath, async root => await _facade.GetGraphDiagnosticsAsync(root, cancellationToken).ConfigureAwait(false));
 
     private static GraphQueryFilters? BuildFilters(string[]? nodeTypes, string[]? relationshipTypes, string? project)
     {

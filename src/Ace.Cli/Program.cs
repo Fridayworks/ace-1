@@ -277,6 +277,7 @@ graphCommand.Arguments.Add(pathArgument);
 graphCommand.Subcommands.Add(graphQueryCommand);
 graphCommand.Subcommands.Add(Cli.BuildGraphGetCommand(pathArgument, graphJson));
 graphCommand.Subcommands.Add(Cli.BuildGraphExpandCommand(pathArgument, graphJson));
+graphCommand.Subcommands.Add(Cli.BuildGraphDiagnosticsCommand(pathArgument, graphJson));
 graphQueryCommand.SetAction(async (parseResult, cancellationToken) => await Cli.RunAsync(async () =>
 {
     // 'path' is declared on the parent 'graph' command and inherited here.
@@ -662,6 +663,67 @@ internal static partial class Cli
                 {
                     Console.WriteLine($"  - [{node.Type}] {node.Id}");
                 }
+            }
+            return 0;
+        }, cancellationToken));
+        return cmd;
+    }
+
+    /// <summary>
+    /// ACE-DC-002 T7: surfaces extraction completeness and diagnostics (ADR-012 D5) —
+    /// whether the graph analysis is incomplete, the counters, capped samples and any
+    /// last integrity rejection.
+    /// </summary>
+    public static Command BuildGraphDiagnosticsCommand(Argument<string> pathArgument, Option<bool> sharedJson)
+    {
+        var cmd = new Command("diagnostics", "Report graph extraction completeness and diagnostics (unresolved symbols, unsupported syntax, missing references, failures).");
+        var json = CreateJsonOption();
+        cmd.Options.Add(json);
+        cmd.SetAction(async (parseResult, cancellationToken) => await RunAsync(async () =>
+        {
+            var path = parseResult.GetValue(pathArgument)!;
+            RequireDirectory(path);
+            var facade = CreateFacade();
+            var report = await facade.GetGraphDiagnosticsAsync(path, cancellationToken);
+            if (UseJson(parseResult, json)) { PrintJson(report); }
+            else
+            {
+                if (!report.Found)
+                {
+                    Console.WriteLine("No graph found for this repository — index or build the graph first.");
+                    return 0;
+                }
+
+                if (report.Completeness is null)
+                {
+                    Console.WriteLine("Graph present but completeness is unknown (persisted before ACE-DC-002) — rebuild to populate.");
+                }
+                else
+                {
+                    Console.WriteLine(report.Completeness.IsComplete
+                        ? "Graph analysis is complete." : "Graph analysis is INCOMPLETE.");
+                }
+                if (report.Completeness is { } c)
+                {
+                    Cli.PrintKv("files", $"{c.FilesAnalyzed}/{c.FilesDiscovered} analyzed, {c.FilesSkipped} skipped");
+                    Cli.PrintKv("diagnostics", $"{c.UnsupportedSyntax} unsupported, {c.UnresolvedSymbols} unresolved, {c.MissingProjectReferences} missing, {c.CompilationErrors} compilation, {c.ExtractionFailures} failures");
+                    Cli.PrintKv("semantic", $"{c.SemanticDepth} ({c.IncompleteSemanticAnalysis} info-level)");
+                }
+                if (report.Rejection is { } rejection)
+                {
+                    Cli.PrintKv("rejection", $"{rejection.Category}: {rejection.Reason}");
+                }
+                if (report.Diagnostics is { Count: > 0 } diagnostics)
+                {
+                    Console.WriteLine($"Diagnostic samples{(report.Truncated ? " (truncated)" : string.Empty)}:");
+                    foreach (var d in diagnostics)
+                    {
+                        var at = d.RelativePath is { } f ? $" at {f}:{d.Line}" : string.Empty;
+                        Console.WriteLine($"  - [{d.Severity}] {d.Category} ({d.Stage}): {d.Message}{at}");
+                    }
+                }
+                Cli.PrintKv("counts", report.Counts.Count == 0 ? "-"
+                    : string.Join(", ", report.Counts.Select(kv => $"{kv.Key}={kv.Value}")));
             }
             return 0;
         }, cancellationToken));

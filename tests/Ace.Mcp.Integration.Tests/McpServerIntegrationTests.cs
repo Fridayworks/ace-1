@@ -1,4 +1,8 @@
+using System.ComponentModel;
+using System.Reflection;
 using System.Text.Json;
+using Ace.Core.Models;
+using Ace.Mcp.Server.Tools;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
@@ -177,6 +181,8 @@ public sealed class McpServerIntegrationTests(McpServerFixture fixture) : IClass
         // ACE-DC-001 T6: relationship-graph query surface.
         "ace_graph_get",
         "ace_graph_expand",
+        // ACE-DC-002 T7: extraction diagnostics surface.
+        "ace_graph_diagnostics",
         "ace_node_get",
         "ace_relationships_get",
         "ace_relationship_path_find",
@@ -327,6 +333,53 @@ public sealed class McpServerIntegrationTests(McpServerFixture fixture) : IClass
         });
         Assert.False(explicitCall.RootElement.TryGetProperty("error", out _), $"explicit changedFiles must still work: {explicitCall.RootElement}");
         Assert.True(explicitCall.RootElement.GetProperty("changedComponents").GetArrayLength() > 0);
+    }
+
+    [Fact]
+    public async Task GraphDiagnostics_AfterBuild_ReportsCompletenessAndSamples()
+    {
+        // Build first so the session run exists regardless of test order within the class.
+        await CallToolJsonAsync("ace_graph_build", new Dictionary<string, object?>
+        {
+            ["repositoryPath"] = fixture.RepositoryPath,
+        });
+
+        using var json = await CallToolJsonAsync("ace_graph_diagnostics", new Dictionary<string, object?>
+        {
+            ["repositoryPath"] = fixture.RepositoryPath,
+        });
+
+        Assert.True(json.RootElement.GetProperty("found").GetBoolean(), "diagnostics must be found after a build");
+
+        // SampleRepo is deliberately polluted (ADR-015): LegacyNotes.cs yields unsupported syntax,
+        // so the honest answer is an incomplete Tier-1 analysis (AC-75a/b).
+        var completeness = json.RootElement.GetProperty("completeness");
+        Assert.False(completeness.GetProperty("isComplete").GetBoolean(), "SampleRepo must report incomplete analysis (deliberate fixture defects)");
+        Assert.True(completeness.GetProperty("unsupportedSyntax").GetInt32() > 0);
+        Assert.Equal("SyntaxOnly", completeness.GetProperty("semanticDepth").GetString());
+
+        // Diagnostics are capped samples with a truncation flag (ADR-012 D6), never silent drops.
+        Assert.True(json.RootElement.TryGetProperty("diagnostics", out var diagnostics) && diagnostics.GetArrayLength() > 0,
+            "expected diagnostic samples for the unsupported-syntax sites");
+    }
+
+    [Fact]
+    public void GraphGetNodeTypeFilter_DescriptionMatchesTheNodeTypeEnum()
+    {
+        // Drift guard (design §1.4): the parameter description is a compile-time literal while
+        // parsing is reflection-based; the advertised list must equal the enum exactly.
+        var parameter = typeof(GraphTools)
+            .GetMethod(nameof(GraphTools.GetGraph))!
+            .GetParameters()
+            .Single(p => p.Name == "nodeTypes");
+        var description = parameter.GetCustomAttribute<DescriptionAttribute>()!.Description;
+
+        var marker = "Valid values: ";
+        var start = description.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"description lacks a 'Valid values: ' list: {description}");
+        var listed = description[(start + marker.Length)..].TrimEnd('.').Split(", ", StringSplitOptions.RemoveEmptyEntries);
+
+        Assert.Equal(Enum.GetNames<NodeType>().OrderBy(n => n, StringComparer.Ordinal), listed.OrderBy(n => n, StringComparer.Ordinal));
     }
 
     // --------------------------------------------------------------- helpers
