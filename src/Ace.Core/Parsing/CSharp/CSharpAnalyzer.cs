@@ -97,6 +97,7 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
             Invocations = walker.Invocations,
             Creations = walker.Creations,
             DiRegistrations = walker.DiRegistrations,
+            Assignments = walker.Assignments,
             Diagnostics = diagnostics,
         };
     }
@@ -119,6 +120,7 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
         private readonly List<InvocationSite> _invocations = [];
         private readonly List<CreationSite> _creations = [];
         private readonly List<DiRegistration> _diRegistrations = [];
+        private readonly List<AssignmentSite> _assignments = [];
         private readonly Stack<string> _namespaceStack = new();
         private readonly Stack<TypeContext> _typeStack = new();
         private readonly Stack<string> _memberStack = new();
@@ -140,6 +142,9 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
         public List<CreationSite> Creations => _creations;
 
         public List<DiRegistration> DiRegistrations => _diRegistrations;
+
+        /// <summary>Field-assignment sites (<c>_x = x</c>) for the constructor-dependency family (AC-55c).</summary>
+        public List<AssignmentSite> Assignments => _assignments;
 
         public override void VisitUsingDirective(UsingDirectiveSyntax node)
         {
@@ -202,6 +207,9 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
                 Signature = NormalizeWhitespace($"{node.ReturnType} {node.Identifier}{node.ParameterList}"),
                 ReturnType = node.ReturnType.ToString(),
                 ParameterTypes = parameterTypes,
+                ParameterNames = ParameterNamesOf(node.ParameterList),
+                GenericParameterNames = node.TypeParameterList?.Parameters
+                    .Select(p => p.Identifier.Text).ToList() ?? [],
                 Attributes = AttributeNames(node.AttributeLists),
                 StartLine = Line(node),
                 StartColumn = Column(node),
@@ -232,6 +240,7 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
                 Kind = MemberKind.Constructor,
                 Signature = NormalizeWhitespace($"{node.Identifier}{node.ParameterList}"),
                 ParameterTypes = parameterTypes,
+                ParameterNames = ParameterNamesOf(node.ParameterList),
                 Attributes = AttributeNames(node.AttributeLists),
                 StartLine = Line(node),
                 StartColumn = Column(node),
@@ -294,13 +303,18 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
             var calleeName = ExtractCalleeName(node.Expression);
             if (calleeName is { Length: > 0 })
             {
+                var siteLine = Line(node);
+                var siteColumn = Column(node);
                 _invocations.Add(new InvocationSite
                 {
                     CalleeName = calleeName,
                     ContainingType = CurrentTypeName,
                     ContainingMember = _memberStack.Count > 0 ? _memberStack.Peek() : string.Empty,
+                    ReceiverName = ExtractReceiverName(node.Expression),
+                    ArgCount = node.ArgumentList.Arguments.Count,
                     File = _filePath,
-                    Line = Line(node),
+                    Line = siteLine,
+                    Column = siteColumn,
                 });
 
                 if (DiRegistrationMethods.Contains(calleeName))
@@ -312,7 +326,8 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
                         ContainingType = CurrentTypeName,
                         ContainingMember = _memberStack.Count > 0 ? _memberStack.Peek() : string.Empty,
                         File = _filePath,
-                        Line = Line(node),
+                        Line = siteLine,
+                        Column = siteColumn,
                     });
                 }
             }
@@ -323,6 +338,7 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
         public override void VisitObjectCreationExpression(ObjectCreationExpressionSyntax node)
         {
             var typeName = SimpleTypeName(node.Type);
+            var creationColumn = Column(node);
             if (typeName.Length > 0)
             {
                 _creations.Add(new CreationSite
@@ -330,13 +346,48 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
                     TypeName = typeName,
                     ContainingType = CurrentTypeName,
                     ContainingMember = _memberStack.Count > 0 ? _memberStack.Peek() : string.Empty,
+                    ArgCount = node.ArgumentList?.Arguments.Count ?? 0,
                     File = _filePath,
                     Line = Line(node),
+                    Column = creationColumn,
                 });
             }
 
             base.VisitObjectCreationExpression(node);
         }
+
+        /// <summary>
+        /// Records a <c>field = parameter</c> assignment inside the owning type only. The target must
+        /// name a declared field of the containing type, so the fact stays syntactic: the extractor can
+        /// later pair it with a constructor parameter of a known declared type (AC-55c, ADR-008 D1).
+        /// </summary>
+        public override void VisitAssignmentExpression(AssignmentExpressionSyntax node)
+        {
+            if (
+                _typeStack.Count > 0
+                && node.IsKind(SyntaxKind.SimpleAssignmentExpression)
+                && node.Left is IdentifierNameSyntax target
+                && node.Right is IdentifierNameSyntax source
+                && HasField(target.Identifier.Text))
+            {
+                _assignments.Add(new AssignmentSite
+                {
+                    Target = target.Identifier.Text,
+                    Value = source.Identifier.Text,
+                    ContainingType = CurrentTypeName,
+                    ContainingMember = _memberStack.Count > 0 ? _memberStack.Peek() : string.Empty,
+                    File = _filePath,
+                    Line = Line(node),
+                    Column = Column(node),
+                });
+            }
+
+            base.VisitAssignmentExpression(node);
+        }
+
+        private bool HasField(string fieldName)
+            => _typeStack.Count > 0 && _typeStack.Peek().Members
+                .Any(m => m.Kind == MemberKind.Field && string.Equals(m.Name, fieldName, StringComparison.Ordinal));
 
         private string CurrentTypeName => _typeStack.Count > 0 ? _typeStack.Peek().Name : string.Empty;
 
@@ -383,6 +434,9 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
                 Kind = kind,
                 BaseTypes = baseList?.Types.Select(t => SimpleTypeName(t.Type)).Where(n => n.Length > 0).ToList() ?? [],
                 Attributes = AttributeNames(attributeLists),
+                GenericParameterNames = node is TypeDeclarationSyntax genericDecl
+                    ? genericDecl.TypeParameterList?.Parameters.Select(p => p.Identifier.Text).ToList() ?? []
+                    : [],
                 StartLine = lineSpan.StartLinePosition.Line + 1,
                 EndLine = lineSpan.EndLinePosition.Line + 1,
                 IsPublic = IsPublic(modifiers),
@@ -399,6 +453,7 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
                 Namespace = context.Namespace,
                 BaseTypes = context.BaseTypes,
                 Attributes = context.Attributes,
+                GenericParameterNames = context.GenericParameterNames,
                 StartLine = context.StartLine,
                 EndLine = context.EndLine,
                 IsPublic = context.IsPublic,
@@ -453,6 +508,43 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
             _ => name.Identifier.Text,
         };
 
+        /// <summary>
+        /// Declared parameter names, index-aligned with the declared types already captured for the
+        /// member. Needed by AC-44a: <c>customer.Validate()</c> inside <c>CalculateDiscount(Customer
+        /// customer)</c> is typed by the <i>parameter</i>, and arity alone cannot answer it.
+        /// </summary>
+        private static IReadOnlyList<string> ParameterNamesOf(ParameterListSyntax parameterList)
+            => parameterList.Parameters.Select(p => p.Identifier.Text).ToList();
+
+        /// <summary>
+        /// Left-most identifier of the receiver of an invocation, empty for an implicit <c>this</c>, a
+        /// <c>base</c>/<c>new</c> target or any receiver that is not rooted in a plain name. Phase B
+        /// records it so stage 4 can resolve the receiver's declared type instead of taking the first
+        /// candidate that happens to share a method name (<c>pool[0]</c>, AC-44b).
+        /// </summary>
+        private static string ExtractReceiverName(ExpressionSyntax expression) => expression switch
+        {
+            MemberAccessExpressionSyntax memberAccess => LeftMostIdentifier(memberAccess.Expression),
+            ConditionalAccessExpressionSyntax conditional => LeftMostIdentifier(conditional.Expression),
+            _ => string.Empty,
+        };
+
+        private static string LeftMostIdentifier(ExpressionSyntax expression) => expression switch
+        {
+            IdentifierNameSyntax identifier => identifier.Identifier.Text,
+            GenericNameSyntax generic => generic.Identifier.Text,
+            AliasQualifiedNameSyntax alias => alias.Name switch
+            {
+                IdentifierNameSyntax aliasIdentifier => aliasIdentifier.Identifier.Text,
+                _ => string.Empty,
+            },
+            MemberAccessExpressionSyntax nested => LeftMostIdentifier(nested.Expression),
+            ConditionalAccessExpressionSyntax nested => LeftMostIdentifier(nested.Expression),
+            PostfixUnaryExpressionSyntax postfix => LeftMostIdentifier(postfix.Operand),
+            PrefixUnaryExpressionSyntax prefix => LeftMostIdentifier(prefix.Operand),
+            _ => string.Empty,
+        };
+
         private static IReadOnlyList<string> ExtractTypeArguments(ExpressionSyntax expression)
         {
             if (expression is MemberAccessExpressionSyntax { Name: GenericNameSyntax generic })
@@ -491,6 +583,9 @@ public sealed class CSharpAnalyzer : IAnalyzer, ISymbolExtractor
             public required IReadOnlyList<string> BaseTypes { get; init; }
 
             public required IReadOnlyList<string> Attributes { get; init; }
+
+            /// <summary>Declared generic parameter names, empty for non-generic types (AC-73d).</summary>
+            public required IReadOnlyList<string> GenericParameterNames { get; init; }
 
             public required int StartLine { get; init; }
 

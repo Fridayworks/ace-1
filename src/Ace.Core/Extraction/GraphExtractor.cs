@@ -28,11 +28,11 @@ namespace Ace.Core.Extraction;
 /// pathological case where even the shipped default normalisation cannot produce a snapshot at all.
 /// </para>
 /// <para>
-/// <b>Phase A boundary (task contract item 1 / design §1.4):</b> stage 4 is invoked through the declared
-/// <see cref="IRelationshipExtractor"/> seam and its diagnostics/candidate accounting are honoured, but its
-/// <i>candidates</i> are not injected into stage 5 — the <see cref="IGraphAssembler"/> contract carries none,
-/// because <c>GraphBuilder</c> still emits the five relationship families itself until they move in Phase B.
-/// Nothing is lost in the interim: the assembled graph already contains those edges.
+/// <b>Phase B (task item 3, design §2.4 / §5 flow):</b> stage 4's <i>candidates</i> are handed to stage 5
+/// through <see cref="IRelationshipAwareAssembler"/> instead of being dropped, so the graph contains exactly
+/// the candidate set the AC-59b invariant is checked over — one extraction per run, never two. An assembler
+/// that does not implement the seam still extracts inline, which is why the seam is optional rather than
+/// mandatory (§2.6: conform to the frozen contracts, do not redesign them).
 /// </para>
 /// </remarks>
 /// <param name="projects">Stage 2: project/solution metadata from discovered files.</param>
@@ -63,10 +63,21 @@ public sealed class GraphExtractor(
     public Func<DiscoveredFile, string?> ReadContent { get; init; } = ReadFromDisk;
 
     /// <summary>
-    /// Clock for <c>GraphBuildRequest.BuiltAtUtc</c>. Pinned in determinism tests; production uses UTC now.
+    /// Clock for the build timestamp, read once per run and handed to stage 5 (edge
+    /// <see cref="Ace.Core.Models.GraphEdge.CreatedAt"/>) and stage 6
+    /// (<c>GraphBuildRequest.BuiltAtUtc</c>) alike. Pinned in determinism tests; production uses UTC now.
     /// The value never enters an id formula (AC-75d), so it cannot move a <c>GraphId</c>.
     /// </summary>
     public Func<DateTime> BuiltAtClock { get; init; } = static () => DateTime.UtcNow;
+
+    /// <summary>
+    /// Receives the stage-5 graph when stage 6 refuses to normalise it at all (design §4.3, RCA R3).
+    /// Without this the caller would lose the raw graph it must keep serving while it reports the typed
+    /// degraded state (NFR-10), because <see cref="ExtractionRunResult"/> only exists for a successful run.
+    /// Additive init-only seam in the same style as <see cref="ReadContent"/>: it changes no contract record
+    /// shape (design §2.3) and caches nothing — it is invoked once, at the moment of rejection.
+    /// </summary>
+    public Action<ICodeGraph, GraphIntegrityException>? OnGraphRejected { get; init; }
 
     /// <summary>
     /// Runs the pipeline over an already-discovered repository and returns the normalised snapshot with
@@ -102,6 +113,13 @@ public sealed class GraphExtractor(
             projectFiles = [];
             solutions = [];
             diagnostics.Add(Failure("projects", ex));
+        }
+
+        // Stage 2 reports malformed project/solution text. The frozen IProjectExtractor signature returns
+        // only the two lists, so its findings are collected through the internal diagnostics seam (§5.3).
+        if (projects is IStageDiagnosticsSource projectFindings)
+        {
+            diagnostics.AddRange(projectFindings.Diagnostics);
         }
         sw2.Stop();
         stages.Add(new ExtractionStageResult(
@@ -173,14 +191,30 @@ public sealed class GraphExtractor(
             "resolution", resolution.TypeCount, 0,
             CountFor(diagnostics, "resolution"), sw35.ElapsedMilliseconds));
 
-        // --- stage 4: relationship candidates (Phase B wires them into stage 5) -------------------------
+        // --- stage 4: relationship candidates -----------------------------------------------------------
         var candidateCount = 0;
+        RelationshipExtractResult? extracted = null;
         var sw4 = Stopwatch.StartNew();
         try
         {
-            var extracted = relationships.Extract(analyzed, projectFiles, resolution, ct);
+            extracted = relationships.Extract(analyzed, projectFiles, resolution, ct);
             candidateCount = extracted.Candidates.Count;
             diagnostics.AddRange(extracted.Diagnostics);
+
+            // AC-59b (design §4.2, task item 5): every counted candidate site must land on exactly one
+            // side of the ledger — a candidate or a diagnostic. A site producing neither is a silent drop,
+            // which is the defect class this feature exists to close, so the breach is recorded as data and
+            // makes the run incomplete (AnalysisCompleteness.Derive gates IsComplete on ExtractionFailure).
+            if (extracted.Candidates.Count + extracted.Diagnostics.Count < extracted.CandidateSiteCount)
+            {
+                diagnostics.Add(new ExtractionDiagnostic(
+                    ExtractionDiagnosticCategory.ExtractionFailure, "error", CSharpRelationshipExtractor.StageLabel,
+                    null, 0, 0,
+                    $"AC-59b breached: {extracted.CandidateSiteCount} candidate sites were counted but only " +
+                    $"{extracted.Candidates.Count} candidates and {extracted.Diagnostics.Count} diagnostics " +
+                    "were returned, so at least one site was dropped without being reported.",
+                    null, extracted.CandidateSiteCount - extracted.Candidates.Count - extracted.Diagnostics.Count));
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -197,14 +231,28 @@ public sealed class GraphExtractor(
         // is reported incomplete instead of propagating (RCA R3).
         var sw5 = Stopwatch.StartNew();
         ICodeGraph graph;
+        // One timestamp for the whole build, taken before stage 5 so the edges and the metadata they end up
+        // inside agree (ADR-011 D2). It is not an identity input anywhere (AC-75d, ADR-016 D4).
+        var builtAtUtc = BuiltAtClock();
         try
         {
-            graph = assembler.Assemble(analyzed, projectFiles, solutions, identity, ct);
+            // The stage-4 output is injected when the assembler accepts it (design §2.4: the pipeline is the
+            // real path). Passing null would make GraphBuilder extract a second time and the edges in the
+            // graph would no longer be the set AC-59b was asserted over.
+            graph = assembler is IRelationshipAwareAssembler aware
+                ? aware.AssembleWithRelationships(analyzed, projectFiles, solutions, identity, extracted, builtAtUtc, ct)
+                : assembler.Assemble(analyzed, projectFiles, solutions, identity, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             graph = new InMemoryCodeGraph();
             diagnostics.Add(Failure("assemble", ex));
+        }
+
+        // Stage-5 structural findings (a solution entry naming an undiscovered project, §5.3 / ADR-013 D3).
+        if (assembler is IStageDiagnosticsSource assemblerFindings)
+        {
+            diagnostics.AddRange(assemblerFindings.Diagnostics);
         }
         sw5.Stop();
         var nodeCount = graph.GetNodes().Count();
@@ -227,7 +275,7 @@ public sealed class GraphExtractor(
             identity.RootPath,
             identity.Revision,
             RepositoryIndex.CurrentAnalyzerVersion,
-            BuiltAtClock(),
+            builtAtUtc,
             completeness,
             capped);
 
@@ -252,7 +300,18 @@ public sealed class GraphExtractor(
                 semanticDepth: options.SemanticDepth.ToString(),
                 diagnosticsTruncated: truncated);
             request = request with { Completeness = completeness, Diagnostics = capped };
-            snapshot = RelationshipGraph.Create(graph, request);
+            try
+            {
+                snapshot = RelationshipGraph.Create(graph, request);
+            }
+            catch (GraphIntegrityException rejected)
+            {
+                // The pathological case named in the remarks: even the shipped default normalisation cannot
+                // produce a snapshot. Hand the raw graph to the caller and let the exception reach it — the
+                // facade converts it into a SnapshotRejection (§4.3) instead of today's silent (null, null).
+                OnGraphRejected?.Invoke(graph, rejected);
+                throw;
+            }
         }
         sw6.Stop();
         stages.Add(new ExtractionStageResult(
