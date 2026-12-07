@@ -582,46 +582,60 @@ public sealed class AceEngineFacadeTests : IDisposable
         // N-1: when every freshness gate passes, LoadSession reuses the persisted aggregate
         // (one normalization pass) instead of rebuilding it — behaviour (ids, counts, metadata)
         // is unchanged, and the snapshot is the persisted object itself.
-        var facade = new AceEngineFacade();
-        var initial = await facade.GetStatusAsync(_repo);
-        Assert.False(initial.Stale);
-
-        var graphPath = Path.Combine(_repo, ".ace", "graph.json");
-        Assert.True(File.Exists(graphPath),
-            $"BLK-02 precondition: expected graph.json at '{graphPath}'. " +
-            "If this fails, a concurrent test may have redirected AceOptions.IndexPath via process env.");
-        DateTime persistedBuiltAt;
-        string persistedGraphId;
-        using (var doc = JsonDocument.Parse(File.ReadAllText(graphPath)))
+        // Phase B (RCA R4, ADR-012): the reuse invariant only holds for a COMPLETE artefact. The
+        // SampleRepo fixture intentionally contains a malformed file (LegacyNotes.cs → UnsupportedSyntax
+        // diagnostics), so its graph is honestly reported incomplete and the bounded RetryIncomplete gate
+        // rebuilds it once per revision — by design. The reuse assertions therefore run against CleanRepo,
+        // the complete fixture introduced by ADR-015; its exact graph content is pinned by CleanRepoCorpusTests.
+        var repo = TestPaths.CreateTempCopyOfFixture("CleanRepo");
+        try
         {
-            var meta = doc.RootElement.GetProperty("metadata");
-            persistedBuiltAt = meta.GetProperty("builtAtUtc").GetDateTime();
-            persistedGraphId = meta.GetProperty("graphId").GetString()!;
+            var facade = new AceEngineFacade();
+            var initial = await facade.GetStatusAsync(repo);
+            Assert.False(initial.Stale);
+            Assert.True(initial.Healthy); // complete artefact precondition for the reuse path
+
+            var graphPath = Path.Combine(repo, ".ace", "graph.json");
+            Assert.True(File.Exists(graphPath),
+                $"BLK-02 precondition: expected graph.json at '{graphPath}'. " +
+                "If this fails, a concurrent test may have redirected AceOptions.IndexPath via process env.");
+            DateTime persistedBuiltAt;
+            string persistedGraphId;
+            using (var doc = JsonDocument.Parse(File.ReadAllText(graphPath)))
+            {
+                var meta = doc.RootElement.GetProperty("metadata");
+                persistedBuiltAt = meta.GetProperty("builtAtUtc").GetDateTime();
+                persistedGraphId = meta.GetProperty("graphId").GetString()!;
+            }
+
+            var writtenAt = File.GetLastWriteTimeUtc(graphPath);
+
+            // New facade instance → cache miss → LoadSession over the same, still-current artifacts.
+            var facade2 = new AceEngineFacade();
+            var reloaded = await facade2.GetGraphAsync(repo);
+
+            // Snapshot populated and identical to the persisted one …
+            Assert.True(reloaded.Nodes.Count > 0);
+            Assert.True(reloaded.Edges.Count > 0);
+            Assert.Equal(persistedGraphId, reloaded.Metadata.GraphId);
+            // … and it *is* the loaded snapshot: builtAtUtc is the persisted timestamp rather than a
+            // freshly recomputed one (AttachSnapshot would have stamped DateTime.UtcNow and repersisted).
+            Assert.Equal(persistedBuiltAt, reloaded.Metadata.BuiltAtUtc);
+            Assert.Equal(GraphSchema.CurrentVersion, reloaded.Metadata.SchemaVersion);
+            // … and nothing was rewritten (no second write, no re-normalization side effects).
+            Assert.Equal(writtenAt, File.GetLastWriteTimeUtc(graphPath));
+
+            // Status keeps reporting the same identity through the reuse path.
+            var status2 = await facade2.GetStatusAsync(repo);
+            Assert.Equal(initial.GraphId, status2.GraphId);
+            Assert.Equal(initial.RepositoryRevision, status2.RepositoryRevision);
+            Assert.Equal(initial.EdgeCount, status2.EdgeCount);
+            Assert.False(status2.Stale);
         }
-
-        var writtenAt = File.GetLastWriteTimeUtc(graphPath);
-
-        // New facade instance → cache miss → LoadSession over the same, still-current artifacts.
-        var facade2 = new AceEngineFacade();
-        var reloaded = await facade2.GetGraphAsync(_repo);
-
-        // Snapshot populated and identical to the persisted one …
-        Assert.True(reloaded.Nodes.Count >= 30);
-        Assert.True(reloaded.Edges.Count >= 60);
-        Assert.Equal(persistedGraphId, reloaded.Metadata.GraphId);
-        // … and it *is* the loaded snapshot: builtAtUtc is the persisted timestamp rather than a
-        // freshly recomputed one (AttachSnapshot would have stamped DateTime.UtcNow and repersisted).
-        Assert.Equal(persistedBuiltAt, reloaded.Metadata.BuiltAtUtc);
-        Assert.Equal(GraphSchema.CurrentVersion, reloaded.Metadata.SchemaVersion);
-        // … and nothing was rewritten (no second write, no re-normalization side effects).
-        Assert.Equal(writtenAt, File.GetLastWriteTimeUtc(graphPath));
-
-        // Status keeps reporting the same identity through the reuse path.
-        var status2 = await facade2.GetStatusAsync(_repo);
-        Assert.Equal(initial.GraphId, status2.GraphId);
-        Assert.Equal(initial.RepositoryRevision, status2.RepositoryRevision);
-        Assert.Equal(initial.EdgeCount, status2.EdgeCount);
-        Assert.False(status2.Stale);
+        finally
+        {
+            TestPaths.DeleteDirectoryQuietly(repo);
+        }
     }
 
     [Fact]

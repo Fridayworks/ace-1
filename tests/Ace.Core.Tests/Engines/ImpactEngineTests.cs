@@ -26,9 +26,23 @@ public sealed class ImpactEngineTests
         Assert.DoesNotContain("CustomerService", report.AffectedComponents);
 
         // Direct vs indirect split.
+        // ACE-DC-002 Phase B reconciliation (old -> new, deliberately NOT loosened):
+        //   old: Assert.Contains(report.IndirectAffectedComponents, c => c.Contains("OrderServiceTests"))
+        //   new: OrderServiceTests is DIRECT, and CustomerController.PlaceOrder is the indirect one.
+        // Why the new set is the honest one: OrderServiceTests.cs:12 contains `new CustomerService(repository)`,
+        // a real constructor/object-creation dependency on the changed type, so the test is a direct dependent.
+        // The old indirect membership came from a `pool[0]` fabrication: OrderServiceTests never calls the
+        // controller - its only PlaceOrder invocation is `orders.PlaceOrder(...)` (OrderServiceTests.cs:24/:34)
+        // on a tuple-deconstructed local the syntax-only tier cannot type. With that guess removed, the only
+        // real path to CustomerController.PlaceOrder is two hops (CustomerService.CalculateDiscount <-
+        // called-by- OrderService.PlaceOrder <-called-by- CustomerController.PlaceOrder, sites
+        // src/Customer.Services/OrderService.cs:24 and src/Customer.Api/CustomerController.cs:36), so the
+        // controller method is the genuinely indirect component.
         Assert.Contains("OrderService", report.DirectAffectedComponents);
         Assert.Contains("CustomerController", report.DirectAffectedComponents);
-        Assert.Contains(report.IndirectAffectedComponents, component => component.Contains("OrderServiceTests", StringComparison.Ordinal));
+        Assert.Contains("OrderServiceTests", report.DirectAffectedComponents);
+        Assert.Contains("CustomerController.PlaceOrder", report.IndirectAffectedComponents);
+        Assert.DoesNotContain("CustomerController.PlaceOrder", report.DirectAffectedComponents);
 
         // Affected projects and APIs.
         Assert.Contains("Customer.Api", report.AffectedProjects);
@@ -65,16 +79,30 @@ public sealed class ImpactEngineTests
             link.Source.StartsWith("CustomerService.", StringComparison.Ordinal) &&
             link.Target.Contains("CustomerController", StringComparison.Ordinal));
 
-        // Indirect chain (depth 3): changed member -> OrderService.PlaceOrder ->
-        // CustomerController.PlaceOrder -> OrderServiceTests method.
+        // Indirect chain: changed member -> OrderService.PlaceOrder -> CustomerController.PlaceOrder.
+        // Both links are real invocations, justified by file:line:
+        //   src/Customer.Services/OrderService.cs:24  CalculateDiscount(customerId, qty) inside PlaceOrder
+        //   src/Customer.Api/CustomerController.cs:36 _orderService.PlaceOrder(id, qty) inside PlaceOrder
         Assert.Contains(report.Evidence, link =>
             link.Source == "OrderService.PlaceOrder" &&
             link.Relationship == "called-by" &&
             link.Target == "CustomerController.PlaceOrder");
+
+        // The test project reaches the changed service through its constructor dependency, not a call:
+        // tests/Customer.Services.Tests/OrderServiceTests.cs:12 `new CustomerService(repository)`.
         Assert.Contains(report.Evidence, link =>
-            link.Source == "CustomerController.PlaceOrder" &&
+            link.Source == "CustomerService" &&
+            link.Relationship == "called-by" &&
+            link.Target == "OrderServiceTests");
+
+        // AC-81c negative assertion (replaces the pre-DC-002 `pool[0]` fabrication): no edge may claim a
+        // test method calls a controller method, because no such invocation exists in the fixture.
+        Assert.DoesNotContain(report.Evidence, link =>
             link.Relationship == "called-by" &&
             link.Target.StartsWith("OrderServiceTests.", StringComparison.Ordinal));
+        Assert.DoesNotContain(report.Evidence, link =>
+            link.Source.StartsWith("OrderServiceTests.", StringComparison.Ordinal) &&
+            link.Target.Contains("CustomerController", StringComparison.Ordinal));
     }
 
     [Fact]

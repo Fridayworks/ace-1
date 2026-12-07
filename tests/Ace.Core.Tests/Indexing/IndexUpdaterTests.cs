@@ -29,8 +29,9 @@ public sealed class IndexUpdaterTests : IDisposable
     {
         var result = _updater.Update(_discovery.Discover(_repo));
 
-        Assert.Equal(18, result.Index.Files.Count);
-        Assert.Equal(18, result.Diff.Added.Count);
+        // 21 after the ADR-015 additive SampleRepo extension (was 18).
+        Assert.Equal(21, result.Index.Files.Count);
+        Assert.Equal(21, result.Diff.Added.Count);
         Assert.Empty(result.Diff.Modified);
         Assert.Empty(result.Diff.Deleted);
         Assert.Empty(result.FailedFiles);
@@ -50,7 +51,7 @@ public sealed class IndexUpdaterTests : IDisposable
         Assert.Equal(_repo, document.RootElement.GetProperty("repository").GetString());
         Assert.True(document.RootElement.GetProperty("indexVersion").GetInt32() >= 1);
         Assert.False(string.IsNullOrEmpty(document.RootElement.GetProperty("analyzerVersion").GetString()));
-        Assert.Equal(18, document.RootElement.GetProperty("files").EnumerateObject().Count());
+        Assert.Equal(21, document.RootElement.GetProperty("files").EnumerateObject().Count());
         Assert.True(document.RootElement.GetProperty("files")
             .GetProperty("src/Customer.Services/CustomerService.cs")
             .TryGetProperty("hash", out _));
@@ -67,7 +68,7 @@ public sealed class IndexUpdaterTests : IDisposable
         Assert.Empty(second.Diff.Modified);
         Assert.Empty(second.Diff.Deleted);
         Assert.Equal(0, second.Diff.ChangedCount);
-        Assert.Equal(18, second.UnchangedCount);
+        Assert.Equal(21, second.UnchangedCount);
     }
 
     [Fact]
@@ -126,8 +127,8 @@ public sealed class IndexUpdaterTests : IDisposable
         Assert.Null(RepositoryIndex.Load(_fileSystem, _repo, _options.IndexPath));
 
         var result = _updater.Update(_discovery.Discover(_repo));
-        Assert.Equal(18, result.Diff.Added.Count);
-        Assert.Equal(18, result.Index.Files.Count);
+        Assert.Equal(21, result.Diff.Added.Count);
+        Assert.Equal(21, result.Index.Files.Count);
     }
 
     [Fact]
@@ -145,8 +146,8 @@ public sealed class IndexUpdaterTests : IDisposable
 
         // Full re-index from scratch recovers.
         var result = _updater.Update(_discovery.Discover(_repo));
-        Assert.Equal(18, result.Diff.Added.Count);
-        Assert.Equal(18, result.Index.Files.Count);
+        Assert.Equal(21, result.Diff.Added.Count);
+        Assert.Equal(21, result.Index.Files.Count);
     }
 
     [Fact]

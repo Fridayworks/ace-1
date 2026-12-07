@@ -1,21 +1,63 @@
 namespace Ace.Core.Tests;
 
 /// <summary>
-/// Locates the shared SampleRepo fixture (tests/TestAssets/SampleRepo) and provides
-/// throw-away copies for tests that need to modify or index files. SampleRepo is a
-/// content asset: it is not part of Ace.sln and never compiled.
+/// Locates the committed fixture corpora under <c>tests/TestAssets</c> and provides throw-away copies
+/// for tests that need to index or modify files. Fixtures are content assets: they are not part of
+/// <c>Ace.sln</c> and are never compiled (ADR-015 D7).
 /// </summary>
+/// <remarks>
+/// <para>
+/// <b>ADR-015 amendment (Phase B).</b> DC-002 adds two more committed roots, so the SampleRepo-only
+/// helpers are generalised: <see cref="CreateTempCopyOfFixture"/> takes the corpus name and every
+/// fixture-reading test goes through it. No test may write into <c>tests/TestAssets/**</c> — the
+/// pipeline creates <c>.ace/</c> artefacts, which would otherwise dirty the tracked tree and leak into
+/// the next run (ADR-015 D7, <see cref="TestPathsFixtureIsolationTests"/>).
+/// </para>
+/// </remarks>
 public static class TestPaths
 {
     public static string RepoRoot { get; } = FindRepoRoot();
 
-    public static string SampleRepo => Path.Combine(RepoRoot, "tests", "TestAssets", "SampleRepo");
+    public static string SampleRepo => Fixture("SampleRepo");
+
+    /// <summary>
+    /// The zero-diagnostic corpus (ADR-015 D5/D7, AC-75b): every written name resolves, so a build of it
+    /// must report a complete analysis and the bidirectional "no unexpected edge" assertion is meaningful.
+    /// </summary>
+    public static string CleanRepo => Fixture("CleanRepo");
+
+    /// <summary>
+    /// The pathological corpus (ADR-015 D2): type/project cycles, duplicate symbols, a dangling project
+    /// reference, an unparseable project file and an unparseable solution line.
+    /// </summary>
+    public static string CycleRepo => Fixture("CycleRepo");
+
+    /// <summary>Absolute path of a committed fixture root by name.</summary>
+    /// <param name="fixtureName">Directory name under <c>tests/TestAssets</c>.</param>
+    /// <returns>The fixture root.</returns>
+    public static string Fixture(string fixtureName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fixtureName);
+        var path = Path.Combine(RepoRoot, "tests", "TestAssets", fixtureName);
+        return Directory.Exists(path)
+            ? path
+            : throw new DirectoryNotFoundException($"Fixture corpus '{fixtureName}' is missing at {path}.");
+    }
 
     /// <summary>Copies SampleRepo into a fresh temp directory; caller must delete it.</summary>
-    public static string CreateTempCopyOfSampleRepo()
+    public static string CreateTempCopyOfSampleRepo() => CreateTempCopyOfFixture("SampleRepo");
+
+    /// <summary>
+    /// Copies a fixture corpus into a fresh temp directory; caller must delete it (ADR-015 D7). The
+    /// copy is what makes an ACE build able to write <c>.ace/graph.json</c> into the repository root
+    /// without touching tracked fixture content.
+    /// </summary>
+    /// <param name="fixtureName">Directory name under <c>tests/TestAssets</c>.</param>
+    /// <returns>The temp copy's root path.</returns>
+    public static string CreateTempCopyOfFixture(string fixtureName)
     {
         var temp = Path.Combine(Path.GetTempPath(), "ace-tests", Guid.NewGuid().ToString("N"));
-        CopyDirectory(SampleRepo, temp);
+        CopyDirectory(Fixture(fixtureName), temp);
         return temp;
     }
 

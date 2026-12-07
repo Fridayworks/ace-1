@@ -17,8 +17,9 @@ public sealed class RepositoryDiscoveryTests
         var context = result.Context;
 
         Assert.Equal(TestPaths.SampleRepo, context.RepositoryPath);
-        Assert.Equal(18, context.FileCount);
-        Assert.Equal(11, context.SourceFileCount); // 8 source + 3 test .cs files
+        // 21 files after the ADR-015 additive corpus extension (+AuditedCustomerRepository/PricingPolicy/TieredCache in Customer.Domain).
+        Assert.Equal(21, context.FileCount);
+        Assert.Equal(14, context.SourceFileCount); // 11 source + 3 test .cs files
         Assert.Equal(4, context.ProjectCount);
 
         Assert.Contains("C#", context.Languages);
@@ -37,7 +38,7 @@ public sealed class RepositoryDiscoveryTests
 
         Assert.Single(result.ByCategory(FileCategory.Solution));
         Assert.Equal(4, result.ByCategory(FileCategory.Project).Count);
-        Assert.Equal(8, result.ByCategory(FileCategory.Source).Count);
+        Assert.Equal(11, result.ByCategory(FileCategory.Source).Count);
         Assert.Equal(3, result.ByCategory(FileCategory.Test).Count);
         Assert.Single(result.ByCategory(FileCategory.Config)); // appsettings.json
 
@@ -77,7 +78,7 @@ public sealed class RepositoryDiscoveryTests
             Assert.DoesNotContain(result.Files, f => f.RelativePath.EndsWith(".key", StringComparison.OrdinalIgnoreCase));
 
             // The pristine SampleRepo content is still there.
-            Assert.Equal(18, result.Context.FileCount);
+            Assert.Equal(21, result.Context.FileCount);
         }
         finally
         {
@@ -151,7 +152,7 @@ public sealed class RepositoryDiscoveryTests
             Assert.DoesNotContain(result.Files, f => f.RelativePath.Contains("EvilLeak", StringComparison.OrdinalIgnoreCase));
 
             // The pristine SampleRepo content is still fully discovered.
-            Assert.Equal(18, result.Context.FileCount);
+            Assert.Equal(21, result.Context.FileCount);
         }
         finally
         {

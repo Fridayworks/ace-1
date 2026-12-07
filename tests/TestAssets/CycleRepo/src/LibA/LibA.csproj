@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LibB\LibB.csproj" />
+    <ProjectReference Include="..\LibC\LibC.csproj" />
+  </ItemGroup>
+
+</Project>
