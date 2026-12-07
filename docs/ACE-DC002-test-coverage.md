@@ -78,7 +78,7 @@ document claims a capability without a passing test here.
 | REQ-DC002-54 | FamilyMatrix.Calls_AmbiguousOverload_EmitsDiagnosticAndNoEdge | invocation discovery |
 | REQ-DC002-55 | FamilyMatrix.ConstructorDependencies_InjectionAndDiRegistration_EmitEdges | constructor-dependency discovery |
 | REQ-DC002-57 | CleanRepoCorpus.CleanRepo_PersistedRelationshipEdges_CarrySitesWithDerivedLocations; Evidence.ToEvidence_ProjectsEdgeFieldsAndEndpointIds | per-relationship evidence (ADR-011 D6 deviation recorded) |
-| REQ-DC002-59 | GraphExtractorTests.RelationshipCandidatesAndTheirDiagnosticsAreHonoured; CycleRepoCorpus.CycleRepo_ExternalBaseType_IsDepthLimitNotEdge | confirmed-edges-only / unresolved→diagnostic. **PARTIAL — DEF-003** (uncounted `TryDeclarationEntry`-false path, no Tier-1 reproducer) |
+| REQ-DC002-59 | GraphExtractorTests.RelationshipCandidatesAndTheirDiagnosticsAreHonoured; CycleRepoCorpus.CycleRepo_ExternalBaseType_IsDepthLimitNotEdge; PartialRepoCorpusTests.PartialRepo_CrossFilePartialAndNestedSites_AreNotSilentlyDropped | confirmed-edges-only / unresolved→diagnostic. **RESOLVED (DEF-003 closed)**: the `TryDeclarationEntry`-false guard is proven unreachable for partial/nested cross-file sites and is now locked by the `PartialRepo` corpus |
 | REQ-DC002-60 | FamilyMatrix.Inherits_AmbiguousBase_EmitsDiagnosticAndNoEdge; CycleRepoCorpus.CycleRepo_DuplicateSymbols_ProduceDiagnosticsAndNoEdges | ambiguity handling |
 | REQ-DC002-61 | GraphExtractorTests.RunAsync_HandsStageFourTheStageThreeFiveResolverAndStageThreeOutput; McpIntegration.ListTools_ReturnsTheExpectedAceToolSet | integration with DC-001 builder |
 | REQ-DC002-62 | Hierarchy.Assemble_NodeIdsAreStableAcrossThreeRebuilds; CleanRepoCorpus.CleanRepo_GraphIdentity_IsIndependentOfTheDiagnosticsSurface | stable identifiers |
@@ -136,11 +136,16 @@ document claims a capability without a passing test here.
 - **Process / design-only / governance REQs** (REQ-01/-02/-03 partial, REQ-70/-71, REQ-95/-96/-97) are
   evidenced by artefacts, not unit tests; the "Covering test" cell marks them `— (process)` /
   `— (design-only)` and points to the artefact rather than fabricating a test name.
-- **REQ-DC002-59 is PARTIAL** (DEF-003): the counted discovery paths and the AC-59b ledger
-  (`GraphExtractor.cs:208-217`) are covered by the tests above, but the `TryDeclarationEntry`-false
-  path in `CSharpRelationshipExtractor` can drop an uncounted partial/nested cross-file site. No
-  Tier-1 reproducer exists; tracked as a follow-up (partial-class corpus → count-and-diagnose or
-  degrade completeness). See `.aisf/reports/ba/ACE-DC002-ba.md`.
+- **REQ-DC002-59 / DEF-003 is RESOLVED** (was PARTIAL): the counted discovery paths and the AC-59b ledger
+  (`GraphExtractor.cs:208-217`) are covered by the tests above. The `TryDeclarationEntry`-false concern
+  (a partial/nested cross-file site dropped without a candidate/diagnostic) was investigated on a
+  dedicated branch and **proven non-reproducible at Tier 1**: `VisitTypeDeclaration` registers every type
+  the walker enters in the file that declares it, and each `partial` file declares the type in its own
+  file, so a site's containing type is always indexed under its `relativePath`. A committed `PartialRepo`
+  corpus (`PartialRepoCorpusTests`, cross-file partial + nested creation sites) locks that invariant —
+  the exact- and predicate-based assertions both pass, so a future regression that made the branch
+  reachable fails loudly. The branch is retained as a defensive guard only (no AC-59b ledger change),
+  per the code review's "no speculative fix" note. See `.aisf/reports/ba/ACE-DC002-ba.md`.
 - **AC-82b** (empty / zero-C# repository) is exercised by GraphExtractorTests.RunAsync_WithNoAnalyzableFiles_YieldsAnEmptyButWellFormedRun
   at the pipeline level; a dedicated end-to-end empty-repo facade test remains an optional follow-up.
 - Re-run any five rows with `dotnet test --filter "FullyQualifiedName~<TestName>"`.

@@ -946,6 +946,20 @@ internal sealed class CSharpRelationshipExtractor : IRelationshipExtractor
             ? memberId
             : entry.TypeId;
 
+    /// <summary>
+    /// The declaring type entry for a relationship site, keyed by the file the site is in plus the type
+    /// name the walker recorded (<c>{relativePath}|{simpleName}</c>).
+    /// </summary>
+    /// <remarks>
+    /// DEF-003 / F-4. A miss returns false and the caller declines the site; the concern was that a
+    /// partial or nested cross-file declaration would fall through and be dropped without a candidate or
+    /// diagnostic. It cannot, for those shapes: the walker registers every type it enters, in the file
+    /// that declares it (<c>VisitTypeDeclaration</c>), and each <c>partial</c> file declares the type in
+    /// its own file, so the site's containing type is always present under <c>relativePath</c>. The
+    /// <c>PartialRepo</c> corpus (tests/Ace.Core.Tests/Extraction/PartialRepoCorpusTests.cs) locks that
+    /// invariant. The branch is kept as a defensive guard only — the AC-59b candidate ledger must not be
+    /// charged a diagnostic for a state the analyzer makes unreachable (code review, deferred fix).
+    /// </remarks>
     private bool TryDeclarationEntry(string relativePath, string typeName, out TypeEntry entry)
     {
         if (typeName.Length > 0)
