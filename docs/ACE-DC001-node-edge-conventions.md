@@ -12,6 +12,12 @@ This document is the normative reference for the **shape** and **identity** of e
 edge that enters a `RelationshipGraph`. It is derived directly from the implementation in
 `src/Ace.Core/Graph/GraphBuilder.cs` and `src/Ace.Core/Graph/RelationshipGraph.cs`.
 
+> **Pointer note (ACE-DC-002, gap G-21).** Several §1/§2/§3 claims below describe vocabulary and
+> emitters that the code never produced (e.g. the `Type`/`File` node values, the `unassigned`
+> orphan bucket, `Field`/`Enum` producers). `docs/ACE-DC002-node-edge-conventions.md` is the
+> corrective reference and **governs where they disagree about current code**; this document
+> remains the record of what DC-001 itself delivered.
+
 ## 1. Node identifier (`GraphNode.Id`)
 
 The node-id grammar is **unchanged by ACE-DC-001** (REQ-DC001-14). Every node id produced by

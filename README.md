@@ -72,6 +72,19 @@ The code relationship graph is built on a dedicated engine and query surface. Se
 - [Visualization integration contract](docs/ACE-DC001-visualization-integration.md)
 - [Test coverage & traceability](docs/ACE-DC001-test-coverage.md)
 
+### Repository Graph Extraction (ACE-DC-002)
+
+Roslyn syntax-based extraction feeds that graph. See:
+
+- [Extraction architecture](docs/ACE-DC002-extraction-architecture.md)
+- [Roslyn integration](docs/ACE-DC002-roslyn-integration.md)
+- [Supported constructs](docs/ACE-DC002-supported-constructs.md)
+- [Relationship discovery rules](docs/ACE-DC002-relationship-discovery-rules.md)
+- [Evidence model](docs/ACE-DC002-evidence-model.md)
+- [Known limitations](docs/ACE-DC002-known-limitations.md)
+- [Incremental analysis design (design only)](docs/ACE-DC002-incremental-analysis-design.md)
+- [Node/edge conventions — corrective reference](docs/ACE-DC002-node-edge-conventions.md)
+
 ## Key Capabilities
 
 | Capability | Description |
