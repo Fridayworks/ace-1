@@ -953,12 +953,17 @@ internal sealed class CSharpRelationshipExtractor : IRelationshipExtractor
     /// <remarks>
     /// DEF-003 / F-4. A miss returns false and the caller declines the site; the concern was that a
     /// partial or nested cross-file declaration would fall through and be dropped without a candidate or
-    /// diagnostic. It cannot, for those shapes: the walker registers every type it enters, in the file
-    /// that declares it (<c>VisitTypeDeclaration</c>), and each <c>partial</c> file declares the type in
-    /// its own file, so the site's containing type is always present under <c>relativePath</c>. The
+    /// diagnostic. It cannot, <i>for those shapes</i>: the walker registers every type it enters, in the
+    /// file that declares it (<c>VisitTypeDeclaration</c>), and each <c>partial</c> file declares the type
+    /// in its own file, so the site's containing type is always present under <c>relativePath</c>. The
     /// <c>PartialRepo</c> corpus (tests/Ace.Core.Tests/Extraction/PartialRepoCorpusTests.cs) locks that
-    /// invariant. The branch is kept as a defensive guard only — the AC-59b candidate ledger must not be
-    /// charged a diagnostic for a state the analyzer makes unreachable (code review, deferred fix).
+    /// invariant, so the miss is unreachable for partial/nested sites and the branch is a defensive guard
+    /// there. It is NOT unreachable in general: a site outside any type (a top-level statement) carries an
+    /// empty containing name and returns false via the <c>typeName.Length == 0</c> branch before the
+    /// candidate is counted. That names no repository type, so it is not a DEF-003 case, but it is a real
+    /// silent-decline tracked separately as DEF-004 (see .aisf/state/project-state.json followUps). This
+    /// guard's behaviour is deliberately unchanged — charging a diagnostic for the partial/nested case
+    /// would perturb the tested AC-59b ledger to cover a state the analyzer cannot produce.
     /// </remarks>
     private bool TryDeclarationEntry(string relativePath, string typeName, out TypeEntry entry)
     {

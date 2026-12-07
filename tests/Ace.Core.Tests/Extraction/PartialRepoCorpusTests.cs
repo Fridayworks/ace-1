@@ -55,9 +55,9 @@ public sealed class PartialRepoCorpusTests
         // The secondary partial file's site (Close) resolves against the same type node as the primary
         // file's site (Open); if the declaration index were keyed to a single owning file, Close would be
         // absent here.
-        Assert.Contains(facts, EdgeFactOf("Session#Open"));
-        Assert.Contains(facts, EdgeFactOf("Session#Close"));
-        Assert.Contains(facts, EdgeFactOf("Node#Link"));
+        Assert.True(facts.Any(EdgeFactOf("Session#Open")), "Session#Open edge missing (partial half one)");
+        Assert.True(facts.Any(EdgeFactOf("Session#Close")), "Session#Close edge missing (cross-file partial half two — the DEF-003 probe)");
+        Assert.True(facts.Any(EdgeFactOf("Node#Link")), "Node#Link edge missing (nested type)");
 
         // Nothing was hidden behind a drop: the build is provably complete, so a missing edge is a real
         // missing edge, not a site swallowed by the guard.
@@ -94,9 +94,9 @@ public sealed class PartialRepoCorpusTests
     // ─── Negative control: the invariant assertion is not vacuous ─────────────────────────────────
 
     /// <summary>
-    /// Proves the "edge present" check above could actually fail: a source-member that never appears
-    /// (a fabricated projection) is absent from the real facts, so <see cref="Assert.Contains"/> over the
-    /// same predicate shape would reject it. Guards the DEF-003 assertion against tautology.
+    /// Proves the "edge present" check above could actually fail: the DEF-003 predicate must discriminate
+    /// — matching exactly one real edge per site and zero for a member that never appears — so the
+    /// "not silently dropped" assertion cannot pass vacuously. Guards the DEF-003 assertion against tautology.
     /// </summary>
     [Fact]
     public async Task PartialRepo_ComparisonFailsOnAFabricatedEdge()
@@ -104,17 +104,23 @@ public sealed class PartialRepoCorpusTests
         using var harness = new FixtureHarness();
         var build = await harness.BuildAsync("PartialRepo");
 
-        var actual = build.RelationshipFacts.ToHashSet();
+        var facts = build.RelationshipFacts;
+
+        // The predicate the invariant test relies on is genuinely discriminative, not always-true.
+        Assert.Equal(1, facts.Count(EdgeFactOf("Session#Open")));
+        Assert.Equal(1, facts.Count(EdgeFactOf("Session#Close")));
+        Assert.Equal(1, facts.Count(EdgeFactOf("Node#Link")));
+        Assert.Equal(0, facts.Count(EdgeFactOf("Session#Ghost")));
+
         var fabricated = new EdgeFact(EdgeType.Calls, P + "Session#Ghost", P + "Ledger", "object-creation", "src/Acme.Partial/Session.cs:99");
-        Assert.DoesNotContain(fabricated, actual);
+        Assert.DoesNotContain(fabricated, facts.ToHashSet());
 
         var withFabrication = AuthoredRelationships().Append(fabricated).ToHashSet();
-        Assert.NotEqual(withFabrication.Count, actual.Count);
-        Assert.NotEmpty(withFabrication.Except(actual));
+        Assert.NotEmpty(withFabrication.Except(facts.ToHashSet()));
     }
 
     /// <summary>Projects a <see cref="EdgeFact"/> shape keyed only on the source member (for Contains).</summary>
-    private static Predicate<EdgeFact> EdgeFactOf(string sourceMember) => fact =>
+    private static Func<EdgeFact, bool> EdgeFactOf(string sourceMember) => fact =>
         fact.Relationship == EdgeType.Calls
         && fact.Evidence == "object-creation"
         && fact.SourceId.EndsWith(sourceMember, StringComparison.Ordinal)

@@ -78,7 +78,7 @@ document claims a capability without a passing test here.
 | REQ-DC002-54 | FamilyMatrix.Calls_AmbiguousOverload_EmitsDiagnosticAndNoEdge | invocation discovery |
 | REQ-DC002-55 | FamilyMatrix.ConstructorDependencies_InjectionAndDiRegistration_EmitEdges | constructor-dependency discovery |
 | REQ-DC002-57 | CleanRepoCorpus.CleanRepo_PersistedRelationshipEdges_CarrySitesWithDerivedLocations; Evidence.ToEvidence_ProjectsEdgeFieldsAndEndpointIds | per-relationship evidence (ADR-011 D6 deviation recorded) |
-| REQ-DC002-59 | GraphExtractorTests.RelationshipCandidatesAndTheirDiagnosticsAreHonoured; CycleRepoCorpus.CycleRepo_ExternalBaseType_IsDepthLimitNotEdge; PartialRepoCorpusTests.PartialRepo_CrossFilePartialAndNestedSites_AreNotSilentlyDropped | confirmed-edges-only / unresolved→diagnostic. **RESOLVED (DEF-003 closed)**: the `TryDeclarationEntry`-false guard is proven unreachable for partial/nested cross-file sites and is now locked by the `PartialRepo` corpus |
+| REQ-DC002-59 | GraphExtractorTests.RelationshipCandidatesAndTheirDiagnosticsAreHonoured; CycleRepoCorpus.CycleRepo_ExternalBaseType_IsDepthLimitNotEdge; PartialRepoCorpusTests.PartialRepo_CrossFilePartialAndNestedSites_AreNotSilentlyDropped | confirmed-edges-only / unresolved→diagnostic. **F-4 / DEF-003 closed** (partial + nested cross-file sites proven non-droppable, locked by the `PartialRepo` corpus). Scoped: out-of-type (top-level-statement) sites → **DEF-004**; renderer-regex **F-5** tracked separately |
 | REQ-DC002-60 | FamilyMatrix.Inherits_AmbiguousBase_EmitsDiagnosticAndNoEdge; CycleRepoCorpus.CycleRepo_DuplicateSymbols_ProduceDiagnosticsAndNoEdges | ambiguity handling |
 | REQ-DC002-61 | GraphExtractorTests.RunAsync_HandsStageFourTheStageThreeFiveResolverAndStageThreeOutput; McpIntegration.ListTools_ReturnsTheExpectedAceToolSet | integration with DC-001 builder |
 | REQ-DC002-62 | Hierarchy.Assemble_NodeIdsAreStableAcrossThreeRebuilds; CleanRepoCorpus.CleanRepo_GraphIdentity_IsIndependentOfTheDiagnosticsSurface | stable identifiers |
@@ -136,15 +136,19 @@ document claims a capability without a passing test here.
 - **Process / design-only / governance REQs** (REQ-01/-02/-03 partial, REQ-70/-71, REQ-95/-96/-97) are
   evidenced by artefacts, not unit tests; the "Covering test" cell marks them `— (process)` /
   `— (design-only)` and points to the artefact rather than fabricating a test name.
-- **REQ-DC002-59 / DEF-003 is RESOLVED** (was PARTIAL): the counted discovery paths and the AC-59b ledger
-  (`GraphExtractor.cs:208-217`) are covered by the tests above. The `TryDeclarationEntry`-false concern
-  (a partial/nested cross-file site dropped without a candidate/diagnostic) was investigated on a
-  dedicated branch and **proven non-reproducible at Tier 1**: `VisitTypeDeclaration` registers every type
-  the walker enters in the file that declares it, and each `partial` file declares the type in its own
-  file, so a site's containing type is always indexed under its `relativePath`. A committed `PartialRepo`
-  corpus (`PartialRepoCorpusTests`, cross-file partial + nested creation sites) locks that invariant —
-  the exact- and predicate-based assertions both pass, so a future regression that made the branch
-  reachable fails loudly. The branch is retained as a defensive guard only (no AC-59b ledger change),
+- **REQ-DC002-59 / DEF-003 is closed for the F-4 scope** (was PARTIAL): the counted discovery paths and
+  the AC-59b ledger (`GraphExtractor.cs:208-217`) are covered by the tests above. The `TryDeclarationEntry`-false
+  concern (a partial/nested cross-file site dropped without a candidate/diagnostic) was investigated on a
+  dedicated branch and **shown non-reproducible for the shapes DEF-003 named**: `VisitTypeDeclaration`
+  registers every type the walker enters in the file that declares it, and each `partial` file declares
+  the type in its own file, so a site's containing type is always indexed under its `relativePath`. The
+  committed `PartialRepo` corpus (`PartialRepoCorpusTests` — cross-file partial + nested creation sites,
+  predicate- and exact-set-asserted, with a discriminative negative control) locks that invariant: a
+  future regression that made the branch reachable for these shapes fails loudly. This closes the claimed
+  scope, not a universal no-drop proof. Two items stay **open and tracked separately**: **DEF-004**
+  (out-of-type / top-level-statement sites carry an empty containing name and are declined before the
+  candidate count — a real silent-decline, but names no repository type) and **F-5** (add `\bweight\b`
+  to the renderer-neutrality guard regex, a DC-001-boundary change). The guard's behaviour is unchanged
   per the code review's "no speculative fix" note. See `.aisf/reports/ba/ACE-DC002-ba.md`.
 - **AC-82b** (empty / zero-C# repository) is exercised by GraphExtractorTests.RunAsync_WithNoAnalyzableFiles_YieldsAnEmptyButWellFormedRun
   at the pipeline level; a dedicated end-to-end empty-repo facade test remains an optional follow-up.
